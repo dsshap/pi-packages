@@ -1,0 +1,39 @@
+{
+	"name": "@dsshap/pi-concise",
+	"version": "1.0.0",
+	"description": "Pi Concise — appends a concise, KISS-oriented system prompt to every agent turn.",
+	"keywords": [
+		"pi",
+		"pi-package",
+		"pi-extension",
+		"pi-coding-agent",
+		"system-prompt",
+		"concise",
+		"kiss"
+	],
+	"type": "module",
+	"files": [
+		"extensions/",
+		"README.md",
+		"LICENSE"
+	],
+	"pi": {
+		"extensions": [
+			"./extensions/index.ts"
+		]
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": ">=0.74.0"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/dsshap/pi-packages.git",
+		"directory": "packages/pi-concise"
+	},
+	"author": "dsshap",
+	"license": "MIT",
+	"bugs": {
+		"url": "https://github.com/dsshap/pi-packages/issues"
+	},
+	"homepage": "https://github.com/dsshap/pi-packages/tree/main/packages/pi-concise#readme"
+}

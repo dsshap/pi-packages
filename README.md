@@ -13,6 +13,7 @@ Pi packages can include extensions, skills, prompt templates, and themes. See th
 | [@dsshap/pi-agent-chain](./packages/pi-agent-chain/) | Agent Chain — sequential pipeline orchestrator for opinionated, repeatable multi-agent workflows |
 | [@dsshap/pi-grid-manager](./packages/pi-grid-manager/) | UI middleware that composes `ui.setWidget()` calls from other extensions into a single side-by-side grid widget (`/grid <N>`) |
 | [@dsshap/pi-gh](./packages/pi-gh/) | GitHub PR prompts (`/pr`, `/triage-pr-feedback`) and a `/gh` diagnostic command |
+| [@dsshap/pi-concise](./packages/pi-concise/) | Appends a concise, KISS-oriented system prompt to every agent turn |
 
 
 Each package has its own README with setup instructions, usage, and configuration details.
@@ -48,6 +49,7 @@ pi install npm:@dsshap/pi-pi-experts
 pi install npm:@dsshap/pi-agent-chain
 pi install npm:@dsshap/pi-grid-manager
 pi install npm:@dsshap/pi-gh
+pi install npm:@dsshap/pi-concise
 
 ```
 

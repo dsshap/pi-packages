@@ -223,7 +223,7 @@ export function renderWidget(w: CapturedWidget, width: number, tui: TUI, theme: 
 	}
 
 	try {
-		return w.instance.render(width);
+		return [...w.instance.render(width)];
 	} catch (err) {
 		return [theme.fg("error", `[${w.key}] render error: ${(err as Error).message}`)];
 	}

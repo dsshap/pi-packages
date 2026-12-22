@@ -11,6 +11,7 @@
   },
   "include": [
     "packages/*/extensions/**/*.ts",
+    "packages/*/src/**/*.ts",
     "packages/*/__tests__/**/*.ts",
     "libraries/*/src/**/*.ts",
     "libraries/*/__tests__/**/*.ts"

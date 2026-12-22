@@ -1,0 +1,13 @@
+name: plan-build-review
+description: "Plan, implement, and review — the standard development cycle"
+
+steps:
+  - agent: planner
+    prompt: "Plan the implementation for: $INPUT"
+    tools: read,grep,find,ls
+  - agent: builder
+    prompt: "Implement the following plan:\n\n$INPUT"
+    tools: read,write,edit,bash,grep,find,ls
+  - agent: code-reviewer
+    prompt: "Review this implementation for bugs, style, and correctness:\n\n$INPUT"
+    tools: read,bash,grep,find,ls

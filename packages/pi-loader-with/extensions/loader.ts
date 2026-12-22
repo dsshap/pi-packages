@@ -17,9 +17,10 @@ import { fileURLToPath } from "node:url";
 // These must be static so the virtualModules map below points at live module
 // objects (same identity as what the host pi process uses).
 import * as _piAgentCore from "@earendil-works/pi-agent-core";
+import type { Provider } from "@earendil-works/pi-ai";
 import * as _piAi from "@earendil-works/pi-ai";
 import * as _piAiOauth from "@earendil-works/pi-ai/oauth";
-import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionFactory, ProviderConfig } from "@earendil-works/pi-coding-agent";
 import * as _piCodingAgent from "@earendil-works/pi-coding-agent";
 import * as _piTui from "@earendil-works/pi-tui";
 import { createJiti } from "jiti/static";
@@ -321,31 +322,51 @@ export function formatLoadFailure(bundlePath: string, attempts: Array<{ path: st
  */
 export function buildPassthroughShim(realPi: ExtensionAPI): ExtensionAPI {
 	return {
-		on: (...args: Parameters<ExtensionAPI["on"]>) => (realPi.on as (...a: unknown[]) => void)(...args),
+		on: ((...args: unknown[]) => (realPi.on as (...a: unknown[]) => void)(...args)) as ExtensionAPI["on"],
 		registerTool: (...args) => realPi.registerTool(...args),
 		registerCommand: (...args) => realPi.registerCommand(...args),
 		registerShortcut: (...args) => realPi.registerShortcut(...args),
 		registerFlag: (...args) => realPi.registerFlag(...args),
 		registerMessageRenderer: (...args) => realPi.registerMessageRenderer(...args),
-		registerProvider: (...args) => realPi.registerProvider(...args),
+		registerMarkdownTransformer: (...args) => realPi.registerMarkdownTransformer(...args),
+		registerEntryRenderer: ((...args: unknown[]) =>
+			(realPi.registerEntryRenderer as (...a: unknown[]) => void)(...args)) as ExtensionAPI["registerEntryRenderer"],
+		registerToolRenderer: (...args) => realPi.registerToolRenderer(...args),
+		registerProvider: ((arg0: Provider | string, arg1?: ProviderConfig) => {
+			if (typeof arg0 === "string") {
+				realPi.registerProvider(arg0, arg1 as ProviderConfig);
+			} else {
+				realPi.registerProvider(arg0);
+			}
+		}) as ExtensionAPI["registerProvider"],
 		unregisterProvider: (...args) => realPi.unregisterProvider(...args),
 		getFlag: (...args) => realPi.getFlag(...args),
 		sendMessage: (...args) => realPi.sendMessage(...args),
 		sendUserMessage: (...args) => realPi.sendUserMessage(...args),
 		appendEntry: (...args) => realPi.appendEntry(...args),
+		appendUsage: (...args) => realPi.appendUsage(...args),
 		setSessionName: (...args) => realPi.setSessionName(...args),
 		getSessionName: () => realPi.getSessionName(),
 		setLabel: (...args) => realPi.setLabel(...args),
 		exec: (...args) => realPi.exec(...args),
 		getActiveTools: () => realPi.getActiveTools(),
 		getAllTools: () => realPi.getAllTools(),
+		registerPendingNamespace: (...args) => realPi.registerPendingNamespace(...args),
+		getPendingNamespaces: () => realPi.getPendingNamespaces(),
+		getSettings: () => realPi.getSettings(),
 		setActiveTools: (...args) => realPi.setActiveTools(...args),
 		getCommands: () => realPi.getCommands(),
 		setModel: (...args) => realPi.setModel(...args),
 		getThinkingLevel: () => realPi.getThinkingLevel(),
 		setThinkingLevel: (...args) => realPi.setThinkingLevel(...args),
+		registerMcpServer: (...args) => realPi.registerMcpServer(...args),
+		unregisterMcpServer: (...args) => realPi.unregisterMcpServer(...args),
+		getMcpServers: () => realPi.getMcpServers(),
+		registerVirtualModel: ((...args: unknown[]) =>
+			(realPi.registerVirtualModel as (...a: unknown[]) => void)(...args)) as ExtensionAPI["registerVirtualModel"],
+		unregisterVirtualModel: (...args) => realPi.unregisterVirtualModel(...args),
 		events: realPi.events,
-	} as ExtensionAPI;
+	} satisfies ExtensionAPI;
 }
 
 // ── loadAndRunExtension ───────────────────────────────────────────────────

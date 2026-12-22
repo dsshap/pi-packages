@@ -12,6 +12,6 @@
 		"lineWidth": 130
 	},
 	"files": {
-		"includes": ["packages/*/extensions/**/*.ts", "packages/*/__tests__/**/*.ts", "vitest.config.ts"]
+		"includes": ["packages/*/extensions/**/*.ts", "packages/*/src/**/*.ts", "packages/*/__tests__/**/*.ts", "vitest.config.ts"]
 	}
 }

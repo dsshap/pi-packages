@@ -759,7 +759,7 @@ export default function (pi: ExtensionAPI) {
 			};
 
 			return {
-				render(width: number): string[] {
+				render(width: number): readonly string[] {
 					lastWidth = width;
 					rebuild(width);
 					return text.render(width);

@@ -1,405 +1,49 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-	type AgentToolResult,
 	CONFIG_DIR_NAME,
 	type ExtensionAPI,
 	type ExtensionContext,
 	getAgentDir,
-	type JsonAgentSessionEvent,
 	type Theme,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { type Component, Text, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { Component, TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type ChainDef, type ChainStep, type LoadedChainConfig, loadChainConfig } from "../src/chain-config.js";
-import { buildSpawnArgs, resolveModel, resolvePiInvocation } from "../src/spawn-args.js";
+import type { ChildSupervisor } from "../src/child-supervisor.js";
+import { truncateModelOutput } from "../src/format.js";
+import {
+	buildChainSystemPrompt,
+	buildWidgetLines as buildPureWidgetLines,
+	renderChainCall,
+	renderChainResult,
+} from "../src/presentation.js";
+import {
+	cloneUsage,
+	composeChainOutput,
+	createStepStates,
+	type RunChainDetails,
+	type StepState,
+	snapshotDetails,
+} from "../src/run-state.js";
+import { resolveModel } from "../src/spawn-args.js";
+import { runStep } from "../src/step-runner.js";
 
 const BUNDLED_AGENTS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "agents");
 const TOOL_NAME = "run_chain";
 const WIDGET_KEY = "agent-chain";
-const GRACE_PERIOD_MS = 2000;
+const PROMPT_SECTION_KEY = "agent-chain";
 const TICK_INTERVAL_MS = 1000;
-const MODEL_OUTPUT_MAX_CHARS = 8000;
-const MAX_STDERR_CHARS = 8000;
-
-type StepStatus = "pending" | "running" | "done" | "error";
-
-interface StepUsage {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheWrite: number;
-	totalTokens: number;
-	cacheWrite1h?: number;
-	reasoning?: number;
-	imageOutput?: number;
-	cost: {
-		input: number;
-		output: number;
-		cacheRead: number;
-		cacheWrite: number;
-		total: number;
-		totalFromProvider?: boolean;
-	};
-}
-
-interface StepState {
-	agent: string;
-	displayName: string;
-	model?: string;
-	status: StepStatus;
-	elapsedMs: number;
-	startedAt?: number;
-	contextTokens: number;
-	output?: string;
-	error?: string;
-	usage?: StepUsage;
-}
-
-interface StepDetails {
-	agent: string;
-	model?: string;
-	status: StepStatus;
-	elapsedMs: number;
-	contextTokens: number;
-	output?: string;
-	error?: string;
-	usage?: StepUsage;
-}
-
-interface RunChainDetails {
-	chain?: string;
-	task?: string;
-	status: "running" | "done" | "error";
-	elapsedMs?: number;
-	fullOutput?: string;
-	error?: string;
-	steps: StepDetails[];
-}
 
 type ConfigState =
 	| { status: "unloaded" }
 	| { status: "loaded"; config: LoadedChainConfig; cwd: string }
 	| { status: "error"; message: string; cwd: string };
 
-type ChildExitCause = "user" | "shutdown" | "normal" | "spawn_error";
-
-interface ChildExitReason {
-	cause: ChildExitCause;
-	exitCode: number;
-	message?: string;
-}
-
-interface ChildSupervisor {
-	waitForExit(): Promise<ChildExitReason>;
-	terminate(cause: "user" | "shutdown"): void;
-	dispose(): void;
-}
-
 const CHAIN_TOOL_PARAMETERS = Type.Object({
 	task: Type.String({ description: "Task to run through the configured agent chain." }),
 });
-
-function displayAgentName(name: string): string {
-	return name
-		.split(/[-_]+/)
-		.filter(Boolean)
-		.map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-		.join(" ");
-}
-
-function formatElapsed(ms: number): string {
-	if (!Number.isFinite(ms) || ms <= 0) return "0s";
-	const totalSeconds = Math.round(ms / 1000);
-	const minutes = Math.floor(totalSeconds / 60);
-	const seconds = totalSeconds % 60;
-	if (minutes === 0) return `${seconds}s`;
-	return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
-}
-
-function formatTokens(n: number): string {
-	if (!Number.isFinite(n) || n <= 0) return "0";
-	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-	if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
-	return `${n}`;
-}
-
-function formatTokenPair(used: number, limit: number): string {
-	const u = formatTokens(used);
-	const l = limit > 0 ? formatTokens(limit) : "?";
-	return `${u}/${l}`;
-}
-
-function ctrlOHint(theme: Theme, description: string): string {
-	return `${theme.fg("dim", "ctrl+o")} ${theme.fg("muted", description)}`;
-}
-
-function chainStatusPrefix(config: LoadedChainConfig): string {
-	return `Chain(${config.source}): ${config.chain.name}`;
-}
-
-function truncateModelOutput(text: string): string {
-	const notice = "\n\n... [truncated]";
-	if (text.length <= MODEL_OUTPUT_MAX_CHARS) return text;
-	return text.slice(0, MODEL_OUTPUT_MAX_CHARS - notice.length) + notice;
-}
-
-function extractAssistantText(message: unknown): string {
-	if (!message || typeof message !== "object") return "";
-	const content = (message as { content?: unknown }).content;
-	if (!Array.isArray(content)) return "";
-	const parts: string[] = [];
-	for (const block of content) {
-		if (block && typeof block === "object" && (block as { type?: unknown }).type === "text") {
-			const text = (block as { text?: unknown }).text;
-			if (typeof text === "string") parts.push(text);
-		}
-	}
-	return parts.join("\n");
-}
-
-function createEmptyUsage(): StepUsage {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
-}
-
-function cloneUsage(usage: StepUsage): StepUsage {
-	return { ...usage, cost: { ...usage.cost } };
-}
-
-function finiteNumber(value: unknown): number {
-	return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function addOptionalUsageNumber(acc: StepUsage, key: "cacheWrite1h" | "reasoning" | "imageOutput", value: unknown): void {
-	if (typeof value === "number" && Number.isFinite(value)) {
-		acc[key] = (acc[key] ?? 0) + value;
-	}
-}
-
-function addUsage(acc: StepUsage, usage: unknown): StepUsage {
-	if (!usage || typeof usage !== "object") return acc;
-	const record = usage as Record<string, unknown>;
-	acc.input += finiteNumber(record.input);
-	acc.output += finiteNumber(record.output);
-	acc.cacheRead += finiteNumber(record.cacheRead);
-	acc.cacheWrite += finiteNumber(record.cacheWrite);
-	acc.totalTokens += finiteNumber(record.totalTokens);
-	addOptionalUsageNumber(acc, "cacheWrite1h", record.cacheWrite1h);
-	addOptionalUsageNumber(acc, "reasoning", record.reasoning);
-	addOptionalUsageNumber(acc, "imageOutput", record.imageOutput);
-	const cost = record.cost && typeof record.cost === "object" ? (record.cost as Record<string, unknown>) : {};
-	acc.cost.input += finiteNumber(cost.input);
-	acc.cost.output += finiteNumber(cost.output);
-	acc.cost.cacheRead += finiteNumber(cost.cacheRead);
-	acc.cost.cacheWrite += finiteNumber(cost.cacheWrite);
-	acc.cost.total += finiteNumber(cost.total);
-	const totalFromProvider = typeof cost.totalFromProvider === "boolean" ? cost.totalFromProvider : false;
-	acc.cost.totalFromProvider =
-		acc.cost.totalFromProvider === undefined ? totalFromProvider : acc.cost.totalFromProvider && totalFromProvider;
-	return acc;
-}
-
-function snapshotDetails(
-	chain: ChainDef | null,
-	task: string,
-	status: RunChainDetails["status"],
-	elapsedMs: number | undefined,
-	fullOutput: string | undefined,
-	error: string | undefined,
-	steps: StepState[],
-): RunChainDetails {
-	const details: RunChainDetails = {
-		status,
-		steps: steps.map((step) => {
-			const stepDetails: StepDetails = {
-				agent: step.agent,
-				status: step.status,
-				elapsedMs: step.elapsedMs,
-				contextTokens: step.contextTokens,
-			};
-			if (step.model !== undefined) stepDetails.model = step.model;
-			if (step.output !== undefined) stepDetails.output = step.output;
-			if (step.error !== undefined) stepDetails.error = truncateModelOutput(step.error);
-			if (step.usage !== undefined) stepDetails.usage = cloneUsage(step.usage);
-			return stepDetails;
-		}),
-	};
-	if (chain) details.chain = chain.name;
-	details.task = task;
-	if (elapsedMs !== undefined) details.elapsedMs = elapsedMs;
-	if (fullOutput !== undefined) details.fullOutput = fullOutput;
-	if (error !== undefined) details.error = truncateModelOutput(error);
-	return details;
-}
-
-function buildChainSystemPrompt(chain: ChainDef): string {
-	const lines: string[] = [`## Agent Chain: ${chain.name}`];
-	if (chain.description.trim() !== "") lines.push(chain.description);
-	lines.push("");
-	const flow = chain.steps.map((step) => displayAgentName(step.agentDef.name)).join(" → ");
-	lines.push(`Flow: ${flow}`);
-	lines.push("");
-	chain.steps.forEach((step, index) => {
-		const description = step.agentDef.description.trim();
-		const suffix = description ? ` — ${description}` : "";
-		lines.push(`${index + 1}. **${displayAgentName(step.agentDef.name)}**${suffix}`);
-	});
-	const orchestratorBody = chain.orchestratorAgent?.body?.trim();
-	if (orchestratorBody) lines.push("", orchestratorBody);
-	return lines.join("\n");
-}
-
-function statusBullet(status: StepStatus, theme: Theme): string {
-	switch (status) {
-		case "pending":
-			return theme.fg("dim", "◇");
-		case "running":
-			return theme.fg("accent", "◆");
-		case "done":
-			return theme.fg("success", "◆");
-		case "error":
-			return theme.fg("error", "◆");
-	}
-}
-
-function createJsonLineParser(onEvent: (event: JsonAgentSessionEvent) => void): { push(chunk: string): void; flush(): void } {
-	let buffer = "";
-	const parseLine = (line: string) => {
-		const normalized = line.endsWith("\r") ? line.slice(0, -1) : line;
-		if (normalized.trim() === "") return;
-		try {
-			onEvent(JSON.parse(normalized) as JsonAgentSessionEvent);
-		} catch {
-			// Ignore malformed lines from the child stdout stream.
-		}
-	};
-	return {
-		push(chunk: string) {
-			buffer += chunk;
-			const lines = buffer.split("\n");
-			buffer = lines.pop() ?? "";
-			for (const line of lines) parseLine(line);
-		},
-		flush() {
-			if (buffer.length > 0) {
-				const remaining = buffer;
-				buffer = "";
-				parseLine(remaining);
-			}
-		},
-	};
-}
-
-function getResultText(result: AgentToolResult<RunChainDetails>): string {
-	if (!result || !Array.isArray(result.content)) return "";
-	const parts: string[] = [];
-	for (const item of result.content) {
-		if (item.type === "text" && typeof item.text === "string") parts.push(item.text);
-	}
-	return parts.join("\n");
-}
-
-// ── Child supervisor ─────────────────────────────────────────
-
-function superviseChild(proc: ChildProcess, opts: { gracePeriodMs: number; signal?: AbortSignal | undefined }): ChildSupervisor {
-	let triggeredCause: ChildExitCause | null = null;
-	let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
-	let resolved = false;
-	const detachers: Array<() => void> = [];
-
-	let resolveExit!: (reason: ChildExitReason) => void;
-	const exitPromise = new Promise<ChildExitReason>((resolvePromise) => {
-		resolveExit = resolvePromise;
-	});
-
-	const runDetachers = () => {
-		while (detachers.length > 0) {
-			const detach = detachers.pop();
-			try {
-				detach?.();
-			} catch {
-				// Best-effort cleanup.
-			}
-		}
-	};
-
-	const terminate = (cause: "user" | "shutdown"): void => {
-		if (resolved || triggeredCause !== null) return;
-		triggeredCause = cause;
-		try {
-			proc.kill("SIGTERM");
-		} catch {
-			// Child may already be gone.
-		}
-		sigkillTimer = setTimeout(() => {
-			try {
-				proc.kill("SIGKILL");
-			} catch {
-				// Child may already be gone.
-			}
-		}, opts.gracePeriodMs);
-	};
-
-	const finalize = (reason: ChildExitReason): void => {
-		if (resolved) return;
-		resolved = true;
-		if (sigkillTimer !== undefined) {
-			clearTimeout(sigkillTimer);
-			sigkillTimer = undefined;
-		}
-		runDetachers();
-		resolveExit(reason);
-	};
-
-	const onClose = (code: number | null) => {
-		finalize({ cause: triggeredCause ?? "normal", exitCode: code ?? 1 });
-	};
-	const onError = (err: Error) => {
-		finalize({ cause: "spawn_error", exitCode: 1, message: err.message });
-	};
-
-	proc.on("close", onClose);
-	proc.on("error", onError);
-	detachers.push(() => proc.off("close", onClose));
-	detachers.push(() => proc.off("error", onError));
-
-	if (opts.signal) {
-		const signal = opts.signal;
-		if (signal.aborted) {
-			terminate("user");
-		} else {
-			const onAbort = () => terminate("user");
-			signal.addEventListener("abort", onAbort, { once: true });
-			detachers.push(() => signal.removeEventListener("abort", onAbort));
-		}
-	}
-
-	return {
-		waitForExit: () => exitPromise,
-		terminate,
-		dispose: () => {
-			if (sigkillTimer !== undefined) {
-				clearTimeout(sigkillTimer);
-				sigkillTimer = undefined;
-			}
-			runDetachers();
-		},
-	};
-}
-
-// Exported for unit tests — NOT public API.
-export const _supervisorInternals = { superviseChild };
 
 export default function extension(pi: ExtensionAPI) {
 	let configState: ConfigState = { status: "unloaded" };
@@ -504,30 +148,23 @@ export default function extension(pi: ExtensionAPI) {
 	function buildWidgetLines(width: number, theme: Theme): string[] {
 		const loadedConfig = configState.status === "loaded" ? configState.config : null;
 		const chain = loadedConfig?.chain ?? activeChain;
-		if (!chain) return [truncateToWidth(theme.fg("dim", "No active chain"), width)];
-		const totalElapsed = currentTotalElapsed();
-		const headerName = loadedConfig ? `${chain.name} (${loadedConfig.source})` : chain.name;
-		const header = `${theme.fg("accent", theme.bold(headerName))} ${theme.fg("dim", formatElapsed(totalElapsed))}`;
-		const lines = [truncateToWidth(header, width)];
-		const cells =
-			stepStates.length === 0
-				? chain.steps.map((step) => `${statusBullet("pending", theme)} ${displayAgentName(step.agentDef.name)}`)
-				: stepStates.map((state) => {
-						const bullet = statusBullet(state.status, theme);
-						const label = `${bullet} ${state.displayName}`;
-						if (state.status === "pending") return label;
-						const liveElapsed =
-							state.status === "running" && state.startedAt !== undefined
-								? Math.max(0, Date.now() - state.startedAt)
-								: state.elapsedMs;
-						const tokens = theme.fg("dim", formatTokenPair(state.contextTokens, parentContextWindow));
-						const elapsed = theme.fg("dim", formatElapsed(liveElapsed));
-						return `${label} ${tokens} ${elapsed}`;
-					});
-		if (cells.length > 0) {
-			lines.push(truncateToWidth(cells.join(theme.fg("muted", " │ ")), width));
-		}
-		return lines;
+		return buildPureWidgetLines({
+			chain,
+			source: loadedConfig?.source,
+			totalElapsedMs: currentTotalElapsed(),
+			stepStates: stepStates.map((state) => ({
+				status: state.status,
+				displayName: state.displayName,
+				contextTokens: state.contextTokens,
+				elapsedMs:
+					state.status === "running" && state.startedAt !== undefined
+						? Math.max(0, Date.now() - state.startedAt)
+						: state.elapsedMs,
+			})),
+			parentContextWindow,
+			width,
+			theme,
+		});
 	}
 
 	function createWidgetComponent(tui: TUI, theme: Theme): Component & { dispose?: () => void } {
@@ -577,11 +214,9 @@ export default function extension(pi: ExtensionAPI) {
 		parentContextWindow = 0;
 		pushUpdate = null;
 		widgetCtx = ctx;
-		ctx.ui.setStatus(WIDGET_KEY, undefined);
 		ctx.ui.setWidget(WIDGET_KEY, undefined);
 		try {
-			const config = loadConfigForContext(ctx, { force: true });
-			ctx.ui.setStatus(WIDGET_KEY, `${chainStatusPrefix(config)} (${config.chain.steps.length})`);
+			loadConfigForContext(ctx, { force: true });
 			if (ctx.mode === "tui") {
 				ctx.ui.setWidget(WIDGET_KEY, (tui: TUI, theme: Theme) => createWidgetComponent(tui, theme));
 			}
@@ -600,7 +235,6 @@ export default function extension(pi: ExtensionAPI) {
 		await Promise.all(supervisors.map((supervisor) => supervisor.waitForExit()));
 		activeSupervisors.clear();
 		ctx.ui.setWidget(WIDGET_KEY, undefined);
-		ctx.ui.setStatus(WIDGET_KEY, undefined);
 		pushUpdate = null;
 		widgetCtx = null;
 		activeChain = null;
@@ -614,7 +248,7 @@ export default function extension(pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (configState.status !== "loaded" || configState.cwd !== ctx.cwd) return;
 		const block = buildChainSystemPrompt(configState.config.chain);
-		event.systemPromptOptions.sections[WIDGET_KEY] = block;
+		event.systemPromptOptions.sections[PROMPT_SECTION_KEY] = block;
 	});
 
 	const tool: ToolDefinition<typeof CHAIN_TOOL_PARAMETERS, RunChainDetails> = {
@@ -641,18 +275,7 @@ export default function extension(pi: ExtensionAPI) {
 					: 0;
 
 			activeChain = chain;
-			stepStates = chain.steps.map((step): StepState => {
-				const state: StepState = {
-					agent: step.agentDef.name,
-					displayName: displayAgentName(step.agentDef.name),
-					status: "pending",
-					elapsedMs: 0,
-					contextTokens: 0,
-				};
-				const model = resolveModel(step.model, ctx.model);
-				if (model !== undefined) state.model = model;
-				return state;
-			});
+			stepStates = createStepStates(chain, ctx.model);
 			chainStartTime = startedAt;
 			chainElapsedMs = null;
 			startTick();
@@ -712,171 +335,33 @@ export default function extension(pi: ExtensionAPI) {
 					updateWidget(generation);
 					emitPartial();
 
-					let stepError: string | undefined;
-					let stepAborted = false;
-					let stepOutput = "";
-					let stderr = "";
-					let lastAssistantText = "";
-					const streamedChunks: string[] = [];
-					let latestProvider: string | undefined;
-					let latestModel: string | undefined;
-					let latestStopReason: string | undefined;
-					let latestErrorMessage: string | undefined;
-					let hasUsage = false;
-					const aggregatedUsage = createEmptyUsage();
-
-					const handleEvent = (event: JsonAgentSessionEvent) => {
-						switch (event.type) {
-							case "message_start": {
-								const message = event.message as { role?: string };
-								if (message.role === "assistant") {
-									streamedChunks.length = 0;
-								}
-								break;
-							}
-							case "message_update": {
-								const assistantEvent = event.assistantMessageEvent;
-								if (assistantEvent.type === "text_delta") {
-									const delta = assistantEvent.delta ?? "";
-									if (delta) streamedChunks.push(delta);
-								} else if (assistantEvent.type === "text_end") {
-									const content = assistantEvent.content ?? "";
-									streamedChunks.length = 0;
-									if (content) streamedChunks.push(content);
-								}
-								break;
-							}
-							case "message_end": {
-								const message = event.message as {
-									role?: string;
-									content?: unknown;
-									usage?: unknown;
-									provider?: unknown;
-									model?: unknown;
-									stopReason?: unknown;
-									errorMessage?: unknown;
-								};
-								if (message.role === "assistant") {
-									const messageText = extractAssistantText(message);
-									if (messageText) lastAssistantText = messageText;
-									const usageRecord =
-										message.usage && typeof message.usage === "object" ? (message.usage as Record<string, unknown>) : undefined;
-									state.contextTokens = usageRecord
-										? finiteNumber(usageRecord.input) + finiteNumber(usageRecord.cacheRead) + finiteNumber(usageRecord.cacheWrite)
-										: 0;
-									if (message.usage && typeof message.usage === "object") {
-										addUsage(aggregatedUsage, message.usage);
-										hasUsage = true;
-									}
-									if (typeof message.provider === "string" && message.provider.length > 0) {
-										latestProvider = message.provider;
-									}
-									if (typeof message.model === "string" && message.model.length > 0) {
-										latestModel = message.model;
-									}
-									if (state.model === undefined && latestProvider && latestModel) {
-										state.model = `${latestProvider}/${latestModel}`;
-									}
-									if (typeof message.stopReason === "string") latestStopReason = message.stopReason;
-									if (typeof message.errorMessage === "string") latestErrorMessage = message.errorMessage;
-									updateWidget(generation);
-								}
-								break;
-							}
-						}
-					};
-
-					let supervisor: ChildSupervisor | null = null;
-					let tempDir: string | null = null;
-					try {
-						tempDir = mkdtempSync(join(tmpdir(), "pi-agent-chain-2-"));
-						const promptFilePath = join(tempDir, "system-prompt.md");
-						writeFileSync(promptFilePath, step.agentDef.body, { encoding: "utf8", mode: 0o600 });
-						const args = buildSpawnArgs({
-							step,
-							promptFilePath,
-							input,
-							original,
-							sessionId: readSessionId(ctx),
-							ctxModel: ctx.model,
-							ctxThinking: ctx.thinkingLevel,
-						});
-						const invocation = resolvePiInvocation(args);
-						const proc = spawn(invocation.command, invocation.args, {
-							cwd: ctx.cwd,
-							shell: false,
-							stdio: ["ignore", "pipe", "pipe"],
-							env: { ...process.env },
-						});
-						supervisor = superviseChild(proc, { gracePeriodMs: GRACE_PERIOD_MS, signal });
-						activeSupervisors.add(supervisor);
-
-						const parser = createJsonLineParser(handleEvent);
-						if (proc.stdout) {
-							proc.stdout.setEncoding("utf8");
-							proc.stdout.on("data", (chunk: string | Buffer) => {
-								const chunkText = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-								parser.push(chunkText);
-							});
-							proc.stdout.on("end", () => parser.flush());
-						}
-						if (proc.stderr) {
-							proc.stderr.setEncoding("utf8");
-							proc.stderr.on("data", (chunk: string | Buffer) => {
-								const chunkText = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-								if (stderr.length < MAX_STDERR_CHARS) {
-									stderr += chunkText.slice(0, MAX_STDERR_CHARS - stderr.length);
-								}
-							});
-						}
-
-						const exit = await supervisor.waitForExit();
-						parser.flush();
-						stepOutput = lastAssistantText || streamedChunks.join("");
-
-						if (exit.cause === "spawn_error") {
-							stepError = truncateModelOutput(`Error spawning agent: ${exit.message ?? "unknown"}`);
-						} else if (exit.cause === "user" || exit.cause === "shutdown") {
-							stepAborted = true;
-							stepError = exit.cause === "user" ? "Aborted by user" : "Aborted due to session shutdown";
-						} else if (exit.exitCode !== 0) {
-							const stderrText = stderr.trim();
-							stepError = `Agent exited with code ${exit.exitCode}${stderrText ? `: ${truncateModelOutput(stderrText)}` : ""}`;
-						} else if (latestStopReason === "error" || latestStopReason === "aborted") {
-							stepAborted = latestStopReason === "aborted";
-							stepError = truncateModelOutput(
-								latestErrorMessage || (latestStopReason === "aborted" ? "Agent aborted" : "Agent reported an error"),
-							);
-						}
-					} catch (error) {
-						stepError = truncateModelOutput(error instanceof Error ? error.message : String(error));
-					} finally {
-						if (supervisor) {
-							activeSupervisors.delete(supervisor);
-							supervisor.dispose();
-						}
-						if (tempDir) {
-							try {
-								rmSync(tempDir, { recursive: true, force: true });
-							} catch {
-								// Best-effort cleanup.
-							}
-						}
-					}
+					const result = await runStep({
+						step,
+						state,
+						input,
+						original,
+						cwd: ctx.cwd,
+						ctxModel: ctx.model,
+						ctxThinking: ctx.thinkingLevel,
+						signal,
+						readSessionId: () => readSessionId(ctx),
+						activeSupervisors,
+						onWidgetUpdate: () => updateWidget(generation),
+					});
 
 					state.elapsedMs = Math.max(0, Date.now() - (state.startedAt ?? Date.now()));
 					state.startedAt = undefined;
-					state.output = stepOutput;
+					state.output = result.output;
 
-					if (hasUsage) {
-						state.usage = cloneUsage(aggregatedUsage);
-						if (latestProvider && latestModel) {
+					if (result.usage !== undefined) {
+						state.usage = cloneUsage(result.usage);
+						if (result.provider && result.model) {
 							try {
 								pi.appendUsage({
 									kind: "subagent",
-									provider: latestProvider,
-									model: latestModel,
-									usage: cloneUsage(aggregatedUsage),
+									provider: result.provider,
+									model: result.model,
+									usage: cloneUsage(result.usage),
 									note: `${chain.name}:${step.agent}`,
 								});
 							} catch {
@@ -885,16 +370,16 @@ export default function extension(pi: ExtensionAPI) {
 						}
 					}
 
-					if (stepError) {
-						const boundedError = truncateModelOutput(stepError);
+					if (result.error) {
+						const boundedError = truncateModelOutput(result.error);
 						state.status = "error";
 						state.error = boundedError;
 						state.startedAt = undefined;
 						failed = true;
-						aborted = aborted || stepAborted || Boolean(signal?.aborted);
+						aborted = aborted || result.aborted || Boolean(signal?.aborted);
 						failureMessage = boundedError;
-						failureEvidence = stepOutput.trim();
-						failureFullOutput = failureEvidence || stderr.trim() || undefined;
+						failureEvidence = result.output.trim();
+						failureFullOutput = failureEvidence || result.stderr.trim() || undefined;
 						updateWidget(generation);
 						emitPartial();
 						break;
@@ -902,8 +387,8 @@ export default function extension(pi: ExtensionAPI) {
 
 					state.status = "done";
 					state.startedAt = undefined;
-					previousOutput = stepOutput;
-					lastOutput = stepOutput;
+					previousOutput = result.output;
+					lastOutput = result.output;
 					updateWidget(generation);
 					emitPartial();
 				}
@@ -935,22 +420,16 @@ export default function extension(pi: ExtensionAPI) {
 					stepStates,
 				);
 
-				const abortedSuffix = aborted ? " (aborted)" : "";
-				const summary = `[chain:${chain.name}] ${finalStatus}${abortedSuffix} in ${Math.round(elapsedMs / 1000)}s`;
-				let composed = summary;
-				if (finalStatus === "done") {
-					composed = `${summary}\n\n${lastOutput}`;
-				} else {
-					const failingIndex = stepStates.findIndex((state) => state.status === "error");
-					const failing = failingIndex >= 0 ? stepStates[failingIndex] : undefined;
-					if (failing) composed += `\n\nFailed at step: ${failing.displayName} (${failing.agent})`;
-					if (failureMessage) composed += `\nError: ${truncateModelOutput(failureMessage)}`;
-					const evidence = failureEvidence.trim();
-					if (evidence && evidence !== (failureMessage ?? "").trim() && !(failureMessage ?? "").includes(evidence)) {
-						composed += `\n\n${truncateModelOutput(evidence)}`;
-					}
-				}
-				text = truncateModelOutput(composed);
+				text = composeChainOutput({
+					chainName: chain.name,
+					status: finalStatus,
+					aborted,
+					elapsedMs,
+					lastOutput,
+					steps: stepStates,
+					failureMessage,
+					failureEvidence,
+				});
 
 				if (sessionGeneration === generation && !shuttingDown) {
 					updateWidget(generation);
@@ -966,63 +445,18 @@ export default function extension(pi: ExtensionAPI) {
 		renderCall(args, theme, context) {
 			const task = typeof args?.task === "string" ? args.task : "";
 			const chainName = activeChain?.name ?? (configState.status === "loaded" ? configState.config.chain.name : "?");
-			const title = `${theme.fg("toolTitle", theme.bold(`${TOOL_NAME} `))}${theme.fg("accent", chainName)}`;
-			const expanded = context.expanded;
-			const hint = ctrlOHint(theme, expanded ? "collapse" : "full prompt");
-			return {
-				invalidate() {},
-				render(width: number): readonly string[] {
-					const hintWidth = visibleWidth(hint);
-					const hintLine = `${" ".repeat(Math.max(0, width - hintWidth))}${truncateToWidth(hint, width)}`;
-					if (expanded) {
-						const prompt = new Text(theme.fg("muted", task || "(empty)"), 0, 0);
-						return [
-							truncateToWidth(title, width),
-							hintLine,
-							truncateToWidth(theme.fg("dim", "Task prompt:"), width),
-							"",
-							...prompt.render(width).map((line) => truncateToWidth(line, width)),
-						];
-					}
-					const preview = task.length > 60 ? `${task.slice(0, 57)}...` : task;
-					const header = `${title}${theme.fg("dim", " — ")}${theme.fg("muted", preview)}`;
-					return [truncateToWidth(header, width), hintLine];
-				},
-			};
+			return renderChainCall({ task, toolName: TOOL_NAME, chainName, expanded: context.expanded, theme });
 		},
-		renderResult(result, _options, theme, context) {
-			const details = result.details as RunChainDetails | undefined;
-			const isError = result.isError === true || context?.isError === true || details?.status === "error";
-			if (!isError) {
-				return {
-					invalidate() {},
-					render(): readonly string[] {
-						return [];
-					},
-				};
-			}
-			const chainName =
-				details?.chain ??
-				activeChain?.name ??
-				(configState.status === "loaded" ? configState.config.chain.name : undefined) ??
-				"chain";
-			const header = `${theme.fg("error", `✗ ${chainName}`)}${theme.fg("dim", " error")}`;
-			const errorMessage = (details?.error ?? "").trim();
-			const fallbackText = getResultText(result).trim();
-			const message = errorMessage || fallbackText;
-			return {
-				invalidate() {},
-				render(width: number): readonly string[] {
-					const lines = [truncateToWidth(header, width)];
-					if (message) {
-						const bounded = truncateModelOutput(message);
-						const errorText = bounded.startsWith("Error:") ? bounded : `Error: ${bounded}`;
-						const errorComponent = new Text(theme.fg("error", errorText), 0, 0);
-						for (const line of errorComponent.render(width)) lines.push(truncateToWidth(line, width));
-					}
-					return lines;
-				},
-			};
+		renderResult(result, options, theme, context) {
+			const chainName = activeChain?.name ?? (configState.status === "loaded" ? configState.config.chain.name : undefined);
+			return renderChainResult({
+				result,
+				chainName,
+				isError: context?.isError === true,
+				expanded: options.expanded,
+				isPartial: options.isPartial,
+				theme,
+			});
 		},
 	};
 

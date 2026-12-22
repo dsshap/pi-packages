@@ -1,36 +1,20 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ChainConfigError, loadChainConfig, parseAgentFile, parseChainYaml } from "../src/chain-config.js";
+import { parseAgentFile, parseChainYaml, parseFlags, resolveAssetPaths, splitShellWords } from "../src/chain-config.js";
+import {
+	captureError,
+	createSandbox,
+	writeBundledAgent as writeBundledAgentAt,
+	writeFixture as writeFixtureAt,
+} from "./helpers.js";
 
+const sandbox = createSandbox("pi-chain-config-");
 let root: string;
 let bundledDir: string;
-let agentDir: string;
-
-function agentMarkdown(name: string, body: string, description = ""): string {
-	return `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n\n${body}\n`;
-}
 
 function writeFixture(relativePath: string, content: string): string {
-	const fullPath = join(root, relativePath);
-	mkdirSync(dirname(fullPath), { recursive: true });
-	writeFileSync(fullPath, content, "utf8");
-	return fullPath;
-}
-
-function writeGlobalConfig(yamlBody: string): string {
-	const yamlPath = join(agentDir, "extensions", "agent-chain.yaml");
-	mkdirSync(dirname(yamlPath), { recursive: true });
-	writeFileSync(yamlPath, yamlBody, "utf8");
-	return yamlPath;
-}
-
-function writeBundledAgent(name: string, body: string, description = `${name} description`): string {
-	const agentPath = join(bundledDir, `${name}.md`);
-	mkdirSync(dirname(agentPath), { recursive: true });
-	writeFileSync(agentPath, agentMarkdown(name, body, description), "utf8");
-	return agentPath;
+	return writeFixtureAt(root, relativePath, content);
 }
 
 function parseYaml(raw: string, relativeYamlPath = "agent-chain.yaml") {
@@ -39,27 +23,17 @@ function parseYaml(raw: string, relativeYamlPath = "agent-chain.yaml") {
 	return parseChainYaml(raw, yamlPath, { bundledDir });
 }
 
-function captureError(fn: () => unknown): ChainConfigError {
-	try {
-		fn();
-	} catch (error) {
-		expect(error).toBeInstanceOf(ChainConfigError);
-		return error as ChainConfigError;
-	}
-	throw new Error("Expected ChainConfigError to be thrown");
-}
-
 beforeEach(() => {
-	root = mkdtempSync(join(tmpdir(), "pi-chain-config-"));
+	sandbox.setup();
+	root = sandbox.root;
 	bundledDir = join(root, "bundled");
-	agentDir = join(root, "agent");
-	writeBundledAgent("planner", "Planner body.", "Plans the work");
-	writeBundledAgent("builder", "Builder body.", "Builds the work");
-	writeBundledAgent("reviewer", "Reviewer body.", "Reviews the work");
+	writeBundledAgentAt(bundledDir, "planner", "Planner body.", "Plans the work");
+	writeBundledAgentAt(bundledDir, "builder", "Builder body.", "Builds the work");
+	writeBundledAgentAt(bundledDir, "reviewer", "Reviewer body.", "Reviews the work");
 });
 
 afterEach(() => {
-	rmSync(root, { recursive: true, force: true });
+	sandbox.cleanup();
 });
 
 describe("parseChainYaml — valid configs and defaults", () => {
@@ -177,8 +151,7 @@ describe("parseChainYaml — strict validation errors", () => {
 	it("rejects unknown root keys with YAML path", () => {
 		const yamlPath = join(root, "agent-chain.yaml");
 		const error = captureError(() => parseYaml("bogus: true\nsteps:\n  - agent: planner\n    prompt: hi\n"));
-		expect(error.message).toContain(yamlPath);
-		expect(error.message).toContain('unknown root key "bogus"');
+		expect(error.message).toBe(`${yamlPath}: unknown root key "bogus"`);
 		expect(error.yamlPath).toBe(yamlPath);
 		expect(error.stepIndex).toBeUndefined();
 	});
@@ -186,23 +159,23 @@ describe("parseChainYaml — strict validation errors", () => {
 	it("rejects unknown step keys with YAML path and step index", () => {
 		const yamlPath = join(root, "agent-chain.yaml");
 		const error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    unexpected: nope\n"));
-		expect(error.message).toContain(yamlPath);
-		expect(error.message).toContain("step[0]");
-		expect(error.message).toContain('unknown step key "unexpected"');
+		expect(error.message).toBe(`${yamlPath}: step[0]: unknown step key "unexpected"`);
 		expect(error.yamlPath).toBe(yamlPath);
 		expect(error.stepIndex).toBe(0);
 	});
 
 	it("rejects an invalid system-prompt value", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		const error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    system-prompt: prepend\n"));
-		expect(error.message).toContain("system-prompt");
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: invalid "system-prompt" value "prepend" (expected "append" or "replace")`);
 	});
 
 	it("rejects an invalid reasoning value", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		const error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    reasoning: ultra\n"));
-		expect(error.message).toContain("reasoning");
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(
+			`${yamlPath}: step[0]: invalid "reasoning" value "ultra" (expected off|minimal|low|medium|high|xhigh|max)`,
+		);
 	});
 
 	it("accepts every valid reasoning level", () => {
@@ -213,60 +186,62 @@ describe("parseChainYaml — strict validation errors", () => {
 	});
 
 	it("rejects missing or empty agent", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		let error = captureError(() => parseYaml("steps:\n  - prompt: hi\n"));
-		expect(error.message).toContain('"agent" is required');
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: "agent" is required and must be a non-empty string`);
 
 		error = captureError(() => parseYaml('steps:\n  - agent: "   "\n    prompt: hi\n'));
-		expect(error.message).toContain('"agent" is required');
+		expect(error.message).toBe(`${yamlPath}: step[0]: "agent" is required and must be a non-empty string`);
 		expect(error.stepIndex).toBe(0);
 	});
 
 	it("rejects missing or empty prompt", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		let error = captureError(() => parseYaml("steps:\n  - agent: planner\n"));
-		expect(error.message).toContain('"prompt" is required');
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: "prompt" is required and must be a non-empty string`);
 
 		error = captureError(() => parseYaml('steps:\n  - agent: planner\n    prompt: "  "\n'));
-		expect(error.message).toContain('"prompt" is required');
+		expect(error.message).toBe(`${yamlPath}: step[0]: "prompt" is required and must be a non-empty string`);
 		expect(error.stepIndex).toBe(0);
 	});
 
 	it("rejects missing, empty, or non-array steps", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
+		const expected = `${yamlPath}: "steps" is required and must be a non-empty list`;
 		let error = captureError(() => parseYaml("name: no-steps\n"));
-		expect(error.message).toContain('"steps" is required');
-		expect(error.message).toContain("agent-chain.yaml");
+		expect(error.message).toBe(expected);
 
 		error = captureError(() => parseYaml("steps: []\n"));
-		expect(error.message).toContain('"steps" is required');
+		expect(error.message).toBe(expected);
 
 		error = captureError(() => parseYaml("steps: not-a-list\n"));
-		expect(error.message).toContain('"steps" is required');
+		expect(error.message).toBe(expected);
 
 		error = captureError(() => parseYaml("steps:\n  agent: planner\n  prompt: hi\n"));
-		expect(error.message).toContain('"steps" is required');
+		expect(error.message).toBe(expected);
 	});
 
 	it("rejects non-mapping step entries", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		const error = captureError(() => parseYaml("steps:\n  - just-a-string\n"));
-		expect(error.message).toContain("step[0]");
-		expect(error.message).toContain("step must be a mapping");
+		expect(error.message).toBe(`${yamlPath}: step[0]: step must be a mapping`);
 	});
 
 	it("rejects non-plain YAML objects such as timestamps", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		const rootError = captureError(() => parseYaml("2020-01-01\n"));
-		expect(rootError.message).toContain("chain config must be a YAML mapping");
+		expect(rootError.message).toBe(`${yamlPath}: chain config must be a YAML mapping`);
 
 		const stepError = captureError(() => parseYaml("steps:\n  - 2020-01-01\n"));
-		expect(stepError.message).toContain("step[0]");
-		expect(stepError.message).toContain("step must be a mapping");
+		expect(stepError.message).toBe(`${yamlPath}: step[0]: step must be a mapping`);
 	});
 
 	it("rejects non-object root values", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		for (const raw of ["", "- one\n- two\n", '"hello"\n', "42\n"]) {
 			const error = captureError(() => parseYaml(raw));
-			expect(error.message).toContain("chain config must be a YAML mapping");
-			expect(error.yamlPath).toBe(join(root, "agent-chain.yaml"));
+			expect(error.message).toBe(`${yamlPath}: chain config must be a YAML mapping`);
+			expect(error.yamlPath).toBe(yamlPath);
 		}
 	});
 
@@ -279,33 +254,137 @@ describe("parseChainYaml — strict validation errors", () => {
 	});
 
 	it("rejects non-string model", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		const error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    model: 123\n"));
-		expect(error.message).toContain('"model" must be a string');
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: "model" must be a string`);
 	});
 
 	it("rejects non-boolean no-builtin-tools", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		const error = captureError(() => parseYaml('steps:\n  - agent: planner\n    prompt: hi\n    no-builtin-tools: "true"\n'));
-		expect(error.message).toContain('"no-builtin-tools" must be a boolean');
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: "no-builtin-tools" must be a boolean`);
 	});
 
 	it("validates name, description, and orchestrator types", () => {
-		expect(captureError(() => parseYaml("name: 123\nsteps:\n  - agent: planner\n    prompt: hi\n")).message).toContain(
-			'"name" must be a string',
+		const yamlPath = join(root, "agent-chain.yaml");
+		expect(captureError(() => parseYaml("name: 123\nsteps:\n  - agent: planner\n    prompt: hi\n")).message).toBe(
+			`${yamlPath}: "name" must be a string`,
 		);
-		expect(captureError(() => parseYaml('name: "  "\nsteps:\n  - agent: planner\n    prompt: hi\n')).message).toContain(
-			'"name" must not be empty',
+		expect(captureError(() => parseYaml('name: "  "\nsteps:\n  - agent: planner\n    prompt: hi\n')).message).toBe(
+			`${yamlPath}: "name" must not be empty`,
 		);
-		expect(captureError(() => parseYaml("description: 7\nsteps:\n  - agent: planner\n    prompt: hi\n")).message).toContain(
-			'"description" must be a string',
+		expect(captureError(() => parseYaml("description: 7\nsteps:\n  - agent: planner\n    prompt: hi\n")).message).toBe(
+			`${yamlPath}: "description" must be a string`,
 		);
-		expect(captureError(() => parseYaml("orchestrator: 7\nsteps:\n  - agent: planner\n    prompt: hi\n")).message).toContain(
-			'"orchestrator" must be a non-empty string',
+		expect(captureError(() => parseYaml("orchestrator: 7\nsteps:\n  - agent: planner\n    prompt: hi\n")).message).toBe(
+			`${yamlPath}: "orchestrator" must be a non-empty string`,
 		);
-		expect(captureError(() => parseYaml('orchestrator: "  "\nsteps:\n  - agent: planner\n    prompt: hi\n')).message).toContain(
-			'"orchestrator" must be a non-empty string',
+		expect(captureError(() => parseYaml('orchestrator: "  "\nsteps:\n  - agent: planner\n    prompt: hi\n')).message).toBe(
+			`${yamlPath}: "orchestrator" must be a non-empty string`,
 		);
+	});
+});
+
+describe("parseChainYaml — validation precedence", () => {
+	it("checks root keys, name, description, orchestrator, chain extensions, then steps", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
+		let error = captureError(() =>
+			parseYaml("bogus: true\nname: 123\ndescription: 7\norchestrator: 7\nextensions: 123\nsteps: []\n"),
+		);
+		expect(error.message).toBe(`${yamlPath}: unknown root key "bogus"`);
+
+		error = captureError(() => parseYaml("name: 123\ndescription: 7\norchestrator: 7\nextensions: 123\nsteps: []\n"));
+		expect(error.message).toBe(`${yamlPath}: "name" must be a string`);
+
+		error = captureError(() => parseYaml("description: 7\norchestrator: 7\nextensions: 123\nsteps: []\n"));
+		expect(error.message).toBe(`${yamlPath}: "description" must be a string`);
+
+		error = captureError(() => parseYaml("orchestrator: 7\nextensions: 123\nsteps: []\n"));
+		expect(error.message).toBe(`${yamlPath}: "orchestrator" must be a non-empty string`);
+
+		error = captureError(() => parseYaml("extensions: 123\nsteps: []\n"));
+		expect(error.message).toBe(`${yamlPath}: extensions must be a comma-separated string or a list of strings`);
+
+		error = captureError(() => parseYaml("extensions: ./missing-root-ext\nsteps: []\n"));
+		expect(error.message).toBe(
+			`${yamlPath}: extension "./missing-root-ext" not found (resolved to ${resolve(root, "missing-root-ext")})`,
+		);
+
+		error = captureError(() => parseYaml("name: no-steps\n"));
+		expect(error.message).toBe(`${yamlPath}: "steps" is required and must be a non-empty list`);
+	});
+
+	it("validates all step entries are mappings before resolving the orchestrator", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
+		const error = captureError(() =>
+			parseYaml("orchestrator: ghost\nsteps:\n  - agent: planner\n    prompt: hi\n  - just-a-string\n"),
+		);
+		expect(error.message).toBe(`${yamlPath}: step[1]: step must be a mapping`);
+		expect(error.stepIndex).toBe(1);
+	});
+
+	it("resolves the orchestrator before parsing individual steps", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
+		const error = captureError(() => parseYaml("orchestrator: ghost\nsteps:\n  - unexpected: nope\n"));
+		expect(error.message).toBe(`${yamlPath}: orchestrator "ghost" not found (searched ${join(bundledDir, "ghost.md")})`);
+		expect(error.yamlPath).toBe(yamlPath);
+		expect(error.stepIndex).toBeUndefined();
+	});
+
+	it("checks step fields and assets in the established order before resolving the agent", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
+		const fields: Array<{ key: string; invalid: string; valid?: string }> = [
+			{ key: "unexpected", invalid: "nope" },
+			{ key: "agent", invalid: '"   "', valid: "missing-agent" },
+			{ key: "prompt", invalid: '"   "', valid: "hi" },
+			{ key: "system-prompt", invalid: "prepend", valid: "append" },
+			{ key: "model", invalid: "123", valid: "valid/model" },
+			{ key: "reasoning", invalid: "ultra", valid: "high" },
+			{ key: "tools", invalid: "123", valid: "read" },
+			{ key: "exclude-tools", invalid: "123", valid: "bash" },
+			{ key: "no-builtin-tools", invalid: '"true"', valid: "false" },
+			{ key: "extensions", invalid: "./missing-ext", valid: "npm:ok" },
+			{ key: "prompt-templates", invalid: "./missing-template", valid: "npm:template" },
+			{ key: "flags", invalid: "123", valid: "--ok" },
+		];
+		const expected = [
+			'unknown step key "unexpected"',
+			'"agent" is required and must be a non-empty string',
+			'"prompt" is required and must be a non-empty string',
+			'invalid "system-prompt" value "prepend" (expected "append" or "replace")',
+			'"model" must be a string',
+			'invalid "reasoning" value "ultra" (expected off|minimal|low|medium|high|xhigh|max)',
+			"tools must be a comma-separated string or a list of strings",
+			"exclude-tools must be a comma-separated string or a list of strings",
+			'"no-builtin-tools" must be a boolean',
+			`extension "./missing-ext" not found (resolved to ${resolve(root, "missing-ext")})`,
+			`prompt-template "./missing-template" not found (resolved to ${resolve(root, "missing-template")})`,
+			'"flags" must be a string or a list of strings',
+		];
+
+		for (let i = 0; i < fields.length; i++) {
+			const entries: string[] = [];
+			for (let j = 0; j < fields.length; j++) {
+				const field = fields[j];
+				const value = j < i ? field.valid : field.invalid;
+				if (value === undefined) continue;
+				entries.push(`${field.key}: ${value}`);
+			}
+			const error = captureError(() => parseYaml(`steps:\n  - ${entries.join("\n    ")}\n`));
+			expect(error.message).toBe(`${yamlPath}: step[0]: ${expected[i]}`);
+			expect(error.yamlPath).toBe(yamlPath);
+			expect(error.stepIndex).toBe(0);
+		}
+
+		const validEntries: string[] = [];
+		for (const field of fields) {
+			if (field.valid !== undefined) validEntries.push(`${field.key}: ${field.valid}`);
+		}
+		const resolutionError = captureError(() => parseYaml(`steps:\n  - ${validEntries.join("\n    ")}\n`));
+		expect(resolutionError.message).toBe(
+			`${yamlPath}: step[0]: step agent "missing-agent" not found (searched ${join(bundledDir, "missing-agent.md")})`,
+		);
+		expect(resolutionError.stepIndex).toBe(0);
 	});
 });
 
@@ -335,23 +414,21 @@ describe("tools, exclude-tools, and model normalization", () => {
 	});
 
 	it("rejects non-string entries in tools lists", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		let error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    tools: [read, 2]\n"));
-		expect(error.message).toContain("tools[1] must be a string");
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: tools[1] must be a string`);
 
 		error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    exclude-tools: [bash, true]\n"));
-		expect(error.message).toContain("exclude-tools[1] must be a string");
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: exclude-tools[1] must be a string`);
 	});
 
 	it("rejects scalar non-string tools and exclude-tools values", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		let error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    tools: 123\n"));
-		expect(error.message).toContain("tools must be a comma-separated string or a list of strings");
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: tools must be a comma-separated string or a list of strings`);
 
 		error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    exclude-tools: true\n"));
-		expect(error.message).toContain("exclude-tools must be a comma-separated string or a list of strings");
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: exclude-tools must be a comma-separated string or a list of strings`);
 	});
 
 	it("trims model, maps empty and wildcard to undefined", () => {
@@ -406,16 +483,17 @@ steps:
 	it("throws for missing relative extensions with YAML path and resolved path", () => {
 		const yamlPath = join(root, "agent-chain.yaml");
 		const error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    extensions: ./missing-ext\n"));
-		expect(error.message).toContain(yamlPath);
-		expect(error.message).toContain("step[0]");
-		expect(error.message).toContain("./missing-ext");
-		expect(error.message).toContain(resolve(root, "missing-ext"));
+		expect(error.message).toBe(
+			`${yamlPath}: step[0]: extension "./missing-ext" not found (resolved to ${resolve(root, "missing-ext")})`,
+		);
 
 		const rootError = captureError(() =>
 			parseYaml("extensions: ./missing-root-ext\nsteps:\n  - agent: planner\n    prompt: hi\n"),
 		);
-		expect(rootError.message).toContain(yamlPath);
-		expect(rootError.message).toContain("./missing-root-ext");
+		expect(rootError.message).toBe(
+			`${yamlPath}: extension "./missing-root-ext" not found (resolved to ${resolve(root, "missing-root-ext")})`,
+		);
+		expect(rootError.yamlPath).toBe(yamlPath);
 		expect(rootError.stepIndex).toBeUndefined();
 	});
 
@@ -472,15 +550,14 @@ steps:
 		let error = captureError(() =>
 			parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    prompt-templates: ./missing-prompts\n"),
 		);
-		expect(error.message).toContain(yamlPath);
-		expect(error.message).toContain("step[0]");
-		expect(error.message).toContain("missing-prompts");
-		expect(error.message).toContain(resolve(root, "missing-prompts"));
+		expect(error.message).toBe(
+			`${yamlPath}: step[0]: prompt-template "./missing-prompts" not found (resolved to ${resolve(root, "missing-prompts")})`,
+		);
 
 		error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    prompt-templates: builtin:core\n"));
-		expect(error.message).toContain("builtin:core");
-		expect(error.message).toContain("step[0]");
-		expect(error.message).toContain(resolve(root, "builtin:core"));
+		expect(error.message).toBe(
+			`${yamlPath}: step[0]: prompt-template "builtin:core" not found (resolved to ${resolve(root, "builtin:core")})`,
+		);
 	});
 
 	it("parses comma-string prompt-templates", () => {
@@ -494,17 +571,16 @@ steps:
 	});
 
 	it("rejects scalar non-string extensions and prompt-templates values", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		let error = captureError(() => parseYaml("extensions: 123\nsteps:\n  - agent: planner\n    prompt: hi\n"));
-		expect(error.message).toContain("extensions must be a comma-separated string or a list of strings");
+		expect(error.message).toBe(`${yamlPath}: extensions must be a comma-separated string or a list of strings`);
 		expect(error.stepIndex).toBeUndefined();
 
 		error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    extensions: 123\n"));
-		expect(error.message).toContain("extensions must be a comma-separated string or a list of strings");
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: extensions must be a comma-separated string or a list of strings`);
 
 		error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    prompt-templates: true\n"));
-		expect(error.message).toContain("prompt-templates must be a comma-separated string or a list of strings");
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: prompt-templates must be a comma-separated string or a list of strings`);
 	});
 });
 
@@ -538,36 +614,36 @@ describe("flags parsing", () => {
 	it("throws on unclosed quotes with step context", () => {
 		const yamlPath = join(root, "agent-chain.yaml");
 		let error = captureError(() => flagsOf(`--msg "oops`));
-		expect(error.message).toContain(yamlPath);
-		expect(error.message).toContain("step[0]");
-		expect(error.message).toContain("unclosed double quote");
+		expect(error.message).toBe(`${yamlPath}: step[0]: flags has an unclosed double quote`);
+		expect(error.yamlPath).toBe(yamlPath);
+		expect(error.stepIndex).toBe(0);
 
 		error = captureError(() => flagsOf(`--tag 'oops`));
-		expect(error.message).toContain("unclosed single quote");
+		expect(error.message).toBe(`${yamlPath}: step[0]: flags has an unclosed single quote`);
 		expect(error.stepIndex).toBe(0);
 	});
 
 	it("throws on trailing backslash", () => {
 		const yamlPath = join(root, "agent-chain.yaml");
 		let error = captureError(() => flagsOf("--path foo\\"));
-		expect(error.message).toContain(yamlPath);
-		expect(error.message).toContain("step[0]");
-		expect(error.message).toContain("trailing backslash");
+		expect(error.message).toBe(`${yamlPath}: step[0]: flags has a trailing backslash`);
+		expect(error.yamlPath).toBe(yamlPath);
+		expect(error.stepIndex).toBe(0);
 
 		error = captureError(() => flagsOf('"foo\\'));
-		expect(error.message).toContain("trailing backslash");
+		expect(error.message).toBe(`${yamlPath}: step[0]: flags has a trailing backslash`);
 	});
 
 	it("rejects non-string flags list entries", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		const error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    flags: [--ok, 123]\n"));
-		expect(error.message).toContain("flags[1] must be a string");
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: flags[1] must be a string`);
 	});
 
 	it("rejects scalar non-string flags values", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
 		const error = captureError(() => parseYaml("steps:\n  - agent: planner\n    prompt: hi\n    flags: 123\n"));
-		expect(error.message).toContain('"flags" must be a string or a list of strings');
-		expect(error.message).toContain("step[0]");
+		expect(error.message).toBe(`${yamlPath}: step[0]: "flags" must be a string or a list of strings`);
 	});
 });
 
@@ -608,9 +684,7 @@ describe("parseAgentFile", () => {
 		const sourcePath = "/tmp/agents/extra.md";
 		const warnings: string[] = [];
 		const agent = parseAgentFile("---\nname: extra\nextra: ignored\ndescription: desc\n---\nBody\n", sourcePath, warnings);
-		expect(warnings).toHaveLength(1);
-		expect(warnings[0]).toContain(sourcePath);
-		expect(warnings[0]).toContain('ignoring unsupported frontmatter key "extra"');
+		expect(warnings).toEqual([`Agent file "${sourcePath}": ignoring unsupported frontmatter key "extra"`]);
 		expect(agent).toEqual({ name: "extra", description: "desc", body: "Body", sourcePath });
 	});
 
@@ -766,9 +840,7 @@ steps:
 		expect(parsed.chain.steps[1].agentDef).toBe(parsed.chain.orchestratorAgent);
 		expect(parsed.chain.steps[2].agentDef).toBe(parsed.chain.steps[3].agentDef);
 		expect(parsed.chain.steps[2].agentDef.sourcePath).toBe(warnAgentPath);
-		expect(parsed.warnings).toHaveLength(1);
-		expect(parsed.warnings[0]).toContain(warnAgentPath);
-		expect(parsed.warnings[0]).toContain('unsupported frontmatter key "extra"');
+		expect(parsed.warnings).toEqual([`Agent file "${warnAgentPath}": ignoring unsupported frontmatter key "extra"`]);
 	});
 
 	it("resolves a relative bundledDir to absolute sourcePaths and dedupes agents", () => {
@@ -783,427 +855,142 @@ steps:
 		expect(parsed.chain.steps[0].agentDef).toBe(parsed.chain.steps[1].agentDef);
 	});
 });
-
-describe("loadChainConfig discovery", () => {
-	function setupDiscovery() {
-		const project = join(root, "project");
-		mkdirSync(project, { recursive: true });
-		const bundledYaml = writeFixture(
-			"bundled/agent-chain.yaml",
-			"name: bundled\nsteps:\n  - agent: planner\n    prompt: bundled\n",
-		);
-		return { project, bundledYaml };
-	}
-
-	function writeProjectConfig(project: string, configDirName: string, name: string): string {
-		const configPath = join(project, configDirName, "agents", "agent-chain.yaml");
-		mkdirSync(dirname(configPath), { recursive: true });
-		writeFileSync(configPath, `name: ${name}\nsteps:\n  - agent: planner\n    prompt: ${name}\n`, "utf8");
-		return configPath;
-	}
-
-	it("uses a flag path relative to cwd over trusted project and bundled configs", () => {
-		const { project } = setupDiscovery();
-		writeProjectConfig(project, ".pi", "project");
-		const flagPath = writeFixture("project/flag-chain.yaml", "name: flagged\nsteps:\n  - agent: planner\n    prompt: flag\n");
-
-		const result = loadChainConfig({
-			cwd: project,
-			flagValue: "flag-chain.yaml",
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: true,
-		});
-		expect(result.chain.name).toBe("flagged");
-		expect(result.sourcePath).toBe(flagPath);
-		expect(result.source).toBe("flag");
-		expect(result.chain.sourcePath).toBe(flagPath);
-		expect(result.warnings).toEqual([]);
+describe("resolveAssetPaths", () => {
+	it("passes extension passthroughs through without checking existence", () => {
+		const yamlPath = join(root, "project", "agent-chain.yaml");
+		const values = ["npm:@scope/x", "git:https://example/x", "builtin:core", "/absolutely/not/checked/ext"];
+		expect(resolveAssetPaths(values, yamlPath, { label: "extension", allowBuiltin: true })).toEqual(values);
 	});
 
-	it("respects an absolute flag path", () => {
-		const { project } = setupDiscovery();
-		const flagPath = writeFixture("outside/abs-flag.yaml", "name: abs-flagged\nsteps:\n  - agent: planner\n    prompt: flag\n");
-		const result = loadChainConfig({
-			cwd: project,
-			flagValue: flagPath,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: false,
-		});
-		expect(result.chain.name).toBe("abs-flagged");
-		expect(result.sourcePath).toBe(flagPath);
-		expect(result.source).toBe("flag");
-		expect(result.warnings).toEqual([]);
+	it("passes prompt-template passthroughs through without checking existence", () => {
+		const yamlPath = join(root, "project", "agent-chain.yaml");
+		const values = ["npm:pkg", "git:github.com/x/y", "/absolutely/not/checked/template"];
+		expect(resolveAssetPaths(values, yamlPath, { label: "prompt-template", allowBuiltin: false })).toEqual(values);
 	});
 
-	it("throws when the flag path is missing instead of falling back", () => {
-		const { project } = setupDiscovery();
-		writeProjectConfig(project, ".pi", "project");
-		const expectedPath = resolve(project, "missing-chain.yaml");
-		const error = captureError(() =>
-			loadChainConfig({
-				cwd: project,
-				flagValue: "missing-chain.yaml",
-				bundledDir,
-				configDirName: ".pi",
-				agentDir,
-				isProjectTrusted: true,
-			}),
-		);
-		expect(error.message).toContain(expectedPath);
-		expect(error.message).toContain("not found");
-	});
-
-	it("throws on flag parse errors instead of falling back", () => {
-		const { project } = setupDiscovery();
-		writeProjectConfig(project, ".pi", "project");
-		const flagPath = writeFixture("project/bad-flag.yaml", "bogus: true\nsteps:\n  - agent: planner\n    prompt: flag\n");
-		const error = captureError(() =>
-			loadChainConfig({
-				cwd: project,
-				flagValue: "bad-flag.yaml",
-				bundledDir,
-				configDirName: ".pi",
-				agentDir,
-				isProjectTrusted: true,
-			}),
-		);
-		expect(error.message).toContain(flagPath);
-		expect(error.message).toContain('unknown root key "bogus"');
-	});
-
-	it("uses the trusted project file when present", () => {
-		const { project } = setupDiscovery();
-		const projectPath = writeProjectConfig(project, ".pi", "project");
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: true,
-		});
-		expect(result.chain.name).toBe("project");
-		expect(result.sourcePath).toBe(projectPath);
-		expect(result.source).toBe("project");
-		expect(result.chain.sourcePath).toBe(projectPath);
-		expect(result.warnings).toEqual([]);
-	});
-
-	it("falls back to bundled when trusted project file is absent", () => {
-		const { project, bundledYaml } = setupDiscovery();
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: true,
-		});
-		expect(result.chain.name).toBe("bundled");
-		expect(result.sourcePath).toBe(bundledYaml);
-		expect(result.source).toBe("bundled");
-		expect(result.warnings).toEqual([]);
-	});
-
-	it("returns a warning and ignores an untrusted project file, using bundled", () => {
-		const { project, bundledYaml } = setupDiscovery();
-		const projectPath = writeProjectConfig(project, ".pi", "project");
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: false,
-		});
-		expect(result.chain.name).toBe("bundled");
-		expect(result.chain.steps[0].prompt).toBe("bundled");
-		expect(result.sourcePath).toBe(bundledYaml);
-		expect(result.source).toBe("bundled");
-		expect(result.warnings).toHaveLength(1);
-		expect(result.warnings[0]).toContain(projectPath);
-		expect(result.warnings[0]).toContain("not trusted");
-	});
-
-	it("returns no warnings when an untrusted project has no config file", () => {
-		const { project, bundledYaml } = setupDiscovery();
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: false,
-		});
-		expect(result.chain.name).toBe("bundled");
-		expect(result.sourcePath).toBe(bundledYaml);
-		expect(result.warnings).toEqual([]);
-	});
-
-	it("throws when the bundled config is missing", () => {
-		const { project } = setupDiscovery();
-		rmSync(join(bundledDir, "agent-chain.yaml"), { force: true });
-		const expectedPath = join(bundledDir, "agent-chain.yaml");
-		const error = captureError(() =>
-			loadChainConfig({
-				cwd: project,
-				bundledDir,
-				configDirName: ".pi",
-				agentDir,
-				isProjectTrusted: true,
-			}),
-		);
-		expect(error.message).toContain(expectedPath);
-		expect(error.message).toContain("not found");
-	});
-
-	it("honors the configDirName parameter", () => {
-		const { project } = setupDiscovery();
-		writeProjectConfig(project, ".pi", "wrong-dir");
-		const customPath = writeProjectConfig(project, "custom-config", "custom-dir");
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: "custom-config",
-			agentDir,
-			isProjectTrusted: true,
-		});
-		expect(result.chain.name).toBe("custom-dir");
-		expect(result.sourcePath).toBe(customPath);
-		expect(result.source).toBe("project");
-		expect(result.warnings).toEqual([]);
-	});
-
-	it("throws on parse errors in the selected project file rather than falling back", () => {
-		const { project } = setupDiscovery();
-		const projectPath = writeFixture(
-			"project/.pi/agents/agent-chain.yaml",
-			"name: project\nbogus: true\nsteps:\n  - agent: planner\n    prompt: project\n",
-		);
-		const error = captureError(() =>
-			loadChainConfig({
-				cwd: project,
-				bundledDir,
-				configDirName: ".pi",
-				agentDir,
-				isProjectTrusted: true,
-			}),
-		);
-		expect(error.message).toContain(projectPath);
-		expect(error.message).toContain('unknown root key "bogus"');
-	});
-
-	it("honors a flag even when the project is untrusted and has invalid config", () => {
-		const { project } = setupDiscovery();
-		writeFixture("project/.pi/agents/agent-chain.yaml", "not-valid: [yaml\n");
-		const flagPath = writeFixture("project/flag-chain.yaml", "name: flag-wins\nsteps:\n  - agent: planner\n    prompt: flag\n");
-		const result = loadChainConfig({
-			cwd: project,
-			flagValue: "flag-chain.yaml",
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: false,
-		});
-		expect(result.chain.name).toBe("flag-wins");
-		expect(result.sourcePath).toBe(flagPath);
-		expect(result.source).toBe("flag");
-		expect(result.warnings).toEqual([]);
-	});
-
-	it("combines discovery warnings with agent parse warnings", () => {
-		const { project } = setupDiscovery();
-		writeProjectConfig(project, ".pi", "project");
-		writeFixture("bundled/warn-agent.md", "---\nname: warn-agent\nextra: x\n---\nBody\n");
-		writeFixture("bundled/agent-chain.yaml", "name: bundled\nsteps:\n  - agent: warn-agent\n    prompt: hi\n");
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: false,
-		});
-		expect(result.warnings).toHaveLength(2);
-		expect(result.warnings[0]).toContain("not trusted");
-		expect(result.warnings[1]).toContain("warn-agent.md");
-	});
-
-	it("uses global config when no flag and no trusted project config exist", () => {
-		const { project } = setupDiscovery();
-		const globalPath = writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: global\n");
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: true,
-		});
-		expect(result.chain.name).toBe("global");
-		expect(result.sourcePath).toBe(globalPath);
-		expect(result.source).toBe("global");
-		expect(result.chain.sourcePath).toBe(globalPath);
-		expect(result.warnings).toEqual([]);
-	});
-
-	it("prefers trusted project config over global config", () => {
-		const { project } = setupDiscovery();
-		const projectPath = writeProjectConfig(project, ".pi", "project");
-		writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: global\n");
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: true,
-		});
-		expect(result.chain.name).toBe("project");
-		expect(result.sourcePath).toBe(projectPath);
-		expect(result.warnings).toEqual([]);
-	});
-
-	it("prefers flag config over global config", () => {
-		const { project } = setupDiscovery();
-		writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: global\n");
-		const flagPath = writeFixture("project/flag-chain.yaml", "name: flagged\nsteps:\n  - agent: planner\n    prompt: flag\n");
-		const result = loadChainConfig({
-			cwd: project,
-			flagValue: "flag-chain.yaml",
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: true,
-		});
-		expect(result.chain.name).toBe("flagged");
-		expect(result.sourcePath).toBe(flagPath);
-		expect(result.warnings).toEqual([]);
-	});
-
-	it("prefers global config over bundled when cwd has no project config", () => {
-		const { project } = setupDiscovery();
-		const globalPath = writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: global\n");
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: false,
-		});
-		expect(result.chain.name).toBe("global");
-		expect(result.sourcePath).toBe(globalPath);
-		expect(result.warnings).toEqual([]);
-	});
-
-	it("warns for an untrusted project file and falls back to global config", () => {
-		const { project } = setupDiscovery();
-		const projectPath = writeProjectConfig(project, ".pi", "project");
-		const globalPath = writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: global\n");
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: false,
-		});
-		expect(result.chain.name).toBe("global");
-		expect(result.sourcePath).toBe(globalPath);
-		expect(result.source).toBe("global");
-		expect(result.chain.sourcePath).toBe(globalPath);
-		expect(result.warnings).toHaveLength(1);
-		expect(result.warnings[0]).toContain(projectPath);
-		expect(result.warnings[0]).toContain("not trusted");
-		expect(result.warnings[0]).toContain("global");
-		expect(result.warnings[0]).toContain(globalPath);
-	});
-
-	it("warns for an untrusted project file and falls back to bundled when no global config exists", () => {
-		const { project, bundledYaml } = setupDiscovery();
-		const projectPath = writeProjectConfig(project, ".pi", "project");
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: false,
-		});
-		expect(result.chain.name).toBe("bundled");
-		expect(result.sourcePath).toBe(bundledYaml);
-		expect(result.source).toBe("bundled");
-		expect(result.warnings).toHaveLength(1);
-		expect(result.warnings[0]).toContain(projectPath);
-		expect(result.warnings[0]).toContain("not trusted");
-		expect(result.warnings[0]).toContain("bundled");
-	});
-
-	it("throws on parse errors in the selected global file rather than falling back", () => {
-		const { project } = setupDiscovery();
-		const globalPath = writeGlobalConfig("name: global\nbogus: true\nsteps:\n  - agent: planner\n    prompt: global\n");
-		const error = captureError(() =>
-			loadChainConfig({
-				cwd: project,
-				bundledDir,
-				configDirName: ".pi",
-				agentDir,
-				isProjectTrusted: true,
-			}),
-		);
-		expect(error.message).toContain(globalPath);
-		expect(error.message).toContain('unknown root key "bogus"');
-		expect(error.yamlPath).toBe(globalPath);
-	});
-
-	it("resolves global relative agent paths against the global YAML directory", () => {
-		const { project } = setupDiscovery();
-		const agentPath = join(agentDir, "extensions", "agents", "custom.md");
-		mkdirSync(dirname(agentPath), { recursive: true });
-		writeFileSync(agentPath, "---\nname: custom-agent\n---\nCustom global body.\n", "utf8");
-		const globalPath = writeGlobalConfig("name: global\nsteps:\n  - agent: ./agents/custom.md\n    prompt: hi\n");
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: true,
-		});
-		const agentDef = result.chain.steps[0].agentDef;
-		expect(agentDef.name).toBe("custom-agent");
-		expect(agentDef.body).toBe("Custom global body.");
-		expect(agentDef.sourcePath).toBe(agentPath);
-		expect(result.chain.sourcePath).toBe(globalPath);
-	});
-
-	it("keeps bare agent names resolving to bundled agents from global config", () => {
-		const { project } = setupDiscovery();
-		writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: hi\n");
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: true,
-		});
-		expect(result.chain.steps[0].agentDef.sourcePath).toBe(join(bundledDir, "planner.md"));
-	});
-
-	it("resolves global relative extensions and prompt-templates against the global YAML directory", () => {
-		const { project } = setupDiscovery();
-		const globalDir = join(agentDir, "extensions");
-		const extDir = join(globalDir, "exts");
+	it("resolves YAML-relative files and directories", () => {
+		const extFile = writeFixture("project/exts/ext.ts", "// ext\n");
+		const extDir = join(root, "project", "exts", "dir-ext");
 		mkdirSync(extDir, { recursive: true });
-		writeFileSync(join(extDir, "ext.ts"), "// ext\n", "utf8");
-		const promptDir = join(globalDir, "prompts");
-		mkdirSync(promptDir, { recursive: true });
-		writeFileSync(join(promptDir, "a.md"), "a\n", "utf8");
-		writeGlobalConfig(
-			"name: global\nextensions: [./exts/ext.ts]\nsteps:\n  - agent: planner\n    prompt: hi\n    prompt-templates: [./prompts/a.md]\n",
+		const templateFile = writeFixture("project/templates/prompt.md", "# prompt\n");
+		const templateDir = join(root, "project", "templates", "dir");
+		mkdirSync(templateDir, { recursive: true });
+		const yamlPath = join(root, "project", "agent-chain.yaml");
+		expect(resolveAssetPaths(["./exts/ext.ts", "./exts/dir-ext"], yamlPath, { label: "extension", allowBuiltin: true })).toEqual([
+			extFile,
+			extDir,
+		]);
+		expect(
+			resolveAssetPaths(["./templates/prompt.md", "./templates/dir"], yamlPath, {
+				label: "prompt-template",
+				allowBuiltin: false,
+			}),
+		).toEqual([templateFile, templateDir]);
+	});
+
+	it("treats builtin: prompt-templates as YAML-relative paths", () => {
+		const yamlPath = join(root, "project", "agent-chain.yaml");
+		const builtinPath = writeFixture("project/builtin:core", "content\n");
+		expect(resolveAssetPaths(["builtin:core"], yamlPath, { label: "prompt-template", allowBuiltin: false })).toEqual([
+			builtinPath,
+		]);
+		const error = captureError(() =>
+			resolveAssetPaths(["builtin:missing"], yamlPath, { label: "prompt-template", allowBuiltin: false }),
 		);
-		const result = loadChainConfig({
-			cwd: project,
-			bundledDir,
-			configDirName: ".pi",
-			agentDir,
-			isProjectTrusted: true,
-		});
-		expect(result.chain.extensions).toEqual([join(extDir, "ext.ts")]);
-		expect(result.chain.steps[0].promptTemplates).toEqual([join(promptDir, "a.md")]);
+		expect(error.message).toBe(
+			`${yamlPath}: prompt-template "builtin:missing" not found (resolved to ${resolve(root, "project", "builtin:missing")})`,
+		);
+		expect(error.yamlPath).toBe(yamlPath);
+		expect(error.stepIndex).toBeUndefined();
+	});
+
+	it("reports exact root and step errors with yamlPath and stepIndex", () => {
+		const yamlPath = join(root, "project", "agent-chain.yaml");
+		const missingExt = resolve(root, "project", "missing-ext");
+		let error = captureError(() => resolveAssetPaths(["./missing-ext"], yamlPath, { label: "extension", allowBuiltin: true }));
+		expect(error.message).toBe(`${yamlPath}: extension "./missing-ext" not found (resolved to ${missingExt})`);
+		expect(error.yamlPath).toBe(yamlPath);
+		expect(error.stepIndex).toBeUndefined();
+
+		error = captureError(() =>
+			resolveAssetPaths(["./missing-ext"], yamlPath, { label: "extension", allowBuiltin: true, stepIndex: 2 }),
+		);
+		expect(error.message).toBe(`${yamlPath}: step[2]: extension "./missing-ext" not found (resolved to ${missingExt})`);
+		expect(error.yamlPath).toBe(yamlPath);
+		expect(error.stepIndex).toBe(2);
+
+		const missingTemplate = resolve(root, "project", "missing-template");
+		error = captureError(() =>
+			resolveAssetPaths(["./missing-template"], yamlPath, { label: "prompt-template", allowBuiltin: false }),
+		);
+		expect(error.message).toBe(`${yamlPath}: prompt-template "./missing-template" not found (resolved to ${missingTemplate})`);
+		expect(error.stepIndex).toBeUndefined();
+
+		error = captureError(() =>
+			resolveAssetPaths(["./missing-template"], yamlPath, {
+				label: "prompt-template",
+				allowBuiltin: false,
+				stepIndex: 4,
+			}),
+		);
+		expect(error.message).toBe(
+			`${yamlPath}: step[4]: prompt-template "./missing-template" not found (resolved to ${missingTemplate})`,
+		);
+		expect(error.yamlPath).toBe(yamlPath);
+		expect(error.stepIndex).toBe(4);
+	});
+});
+
+describe("flags helpers", () => {
+	it("tokenizes empty quoted tokens, adjacent fragments, and whitespace", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
+		expect(splitShellWords(`"" ''`, yamlPath)).toEqual(["", ""]);
+		expect(splitShellWords(`foo"bar baz"'qux'`, yamlPath)).toEqual(["foobar bazqux"]);
+		expect(splitShellWords("  a\tb\nc  ", yamlPath)).toEqual(["a", "b", "c"]);
+	});
+
+	it("applies quote-specific escaping rules", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
+		expect(splitShellWords(String.raw`'a\b'`, yamlPath)).toEqual(["a\\b"]);
+		expect(splitShellWords(String.raw`"a\nb"`, yamlPath)).toEqual(["a\\nb"]);
+		expect(splitShellWords(String.raw`"a\"b\\c"`, yamlPath)).toEqual(['a"b\\c']);
+		expect(splitShellWords(String.raw`\a\ b`, yamlPath)).toEqual(["a b"]);
+	});
+
+	it("preserves list values verbatim and defaults undefined to an empty list", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
+		expect(parseFlags(undefined, yamlPath)).toEqual([]);
+		expect(parseFlags([" --tag ", "research lab", ""], yamlPath)).toEqual([" --tag ", "research lab", ""]);
+		expect(parseFlags("--msg 'hi there'", yamlPath)).toEqual(["--msg", "hi there"]);
+	});
+
+	it("throws exact errors with path, step context, and trailing-backslash precedence", () => {
+		const yamlPath = join(root, "agent-chain.yaml");
+		let error = captureError(() => splitShellWords(`--msg "oops`, yamlPath));
+		expect(error.message).toBe(`${yamlPath}: flags has an unclosed double quote`);
+		expect(error.yamlPath).toBe(yamlPath);
+		expect(error.stepIndex).toBeUndefined();
+
+		error = captureError(() => splitShellWords("--tag 'oops", yamlPath, 1));
+		expect(error.message).toBe(`${yamlPath}: step[1]: flags has an unclosed single quote`);
+		expect(error.stepIndex).toBe(1);
+
+		error = captureError(() => splitShellWords("--path foo\\", yamlPath));
+		expect(error.message).toBe(`${yamlPath}: flags has a trailing backslash`);
+
+		error = captureError(() => splitShellWords('"foo\\', yamlPath, 2));
+		expect(error.message).toBe(`${yamlPath}: step[2]: flags has a trailing backslash`);
+		expect(error.stepIndex).toBe(2);
+
+		error = captureError(() => splitShellWords("'foo\\", yamlPath, 3));
+		expect(error.message).toBe(`${yamlPath}: step[3]: flags has an unclosed single quote`);
+
+		error = captureError(() => parseFlags(["--ok", 123], yamlPath, 4));
+		expect(error.message).toBe(`${yamlPath}: step[4]: flags[1] must be a string`);
+		expect(error.stepIndex).toBe(4);
+
+		error = captureError(() => parseFlags(123, yamlPath, 5));
+		expect(error.message).toBe(`${yamlPath}: step[5]: "flags" must be a string or a list of strings`);
+		expect(error.stepIndex).toBe(5);
 	});
 });

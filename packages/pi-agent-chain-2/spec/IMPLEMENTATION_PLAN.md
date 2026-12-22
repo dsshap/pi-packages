@@ -14,7 +14,9 @@
 - Add row to root `README.md` packages table. Do **not** touch root `package.json` `pi.extensions` or `packages/pi-agent-chain`.
 - Update `biome.json` `files.includes` and `tsconfig.json` `include` to cover `packages/*/src/**/*.ts` (new `src/` modules otherwise escape Biome).
 
-## 2. `src/chain-config.ts` — pure config layer
+## 2. `src/chain-config.ts` — pure config layer (including config errors and flags parsing)
+
+- Owns `ChainConfigError`, `ChainConfigErrorInit`, `contextPrefix`, `configError`, `splitShellWords`, and `parseFlags` alongside chain/agent parsing.
 
 - Types: `ChainStep`, `ChainDef`, `AgentDef`.
 - `parseChainYaml(raw, yamlPath)` using `js-yaml`:
@@ -44,6 +46,10 @@
 
 ## 4. `extensions/index.ts` — extension entry
 
+- `src/run-state.ts` owns run/step types (`StepStatus`, `StepState`, `StepDetails`, `RunChainDetails`), usage types and helpers (`StepUsage`, `createEmptyUsage`, `cloneUsage`, `addUsage`, `contextTokensFromUsage`, etc.), and state/output helpers (`createStepStates`, `snapshotDetails`, `composeChainOutput`).
+- `src/step-runner.ts` owns step process execution and JSONL parsing (`JsonLineParser`, `createJsonLineParser`); `src/step-events.ts` applies parsed events to step state.
+- `src/presentation.ts` owns widget rendering (`buildWidgetLines`), tool rendering (`renderChainCall`, `renderChainResult`, `getResultText`), and `buildChainSystemPrompt`.
+
 - Register `--agent-chain` string flag. Do not read `pi.getFlag()` in the factory (it returns only the default there); read it in `session_start` and lazily in `run_chain`.
 - No factory-time background resources; register tool/events synchronously. Load config in `session_start` and lazily before `run_chain`; pass `ctx.isProjectTrusted()` and `agentDir: getAgentDir()` (evaluated at config-load time, not module load) into the loader. Store load error.
 - Register single `run_chain` tool:
@@ -56,7 +62,7 @@
   - On step failure/abort: stop, return failing step + output with `isError: true` (content + details preserved), no auto-retry. Load error throws from execute.
   - Return rich `details`: per-step agent/model/status/elapsed/usage/output summary + full output; truncate model-facing text (~8k). Keep `details` type consistent across partial (`onUpdate`) and final results.
 - Child supervision: port `superviseChild` (SIGTERM → grace → SIGKILL, abort signal, idempotent), track active supervisors, terminate all and await on `session_shutdown`; make handler idempotent.
-- UI: mount compact widget only when `ctx.mode === "tui"` (component factories ignored in RPC, no-op in print/json). Widget component caches lines by width, implements `render(width)`, `invalidate()`, optional `dispose()`, calls `invalidate()` + `tui.requestRender()` after state changes, uses `visibleWidth`/`truncateToWidth`, and returns a fresh lines array when content changes. `ctx.ui.setStatus` for footer status; clear widget/status and stop 1 Hz tick on completion/shutdown (tick only during active run).
+- UI: mount compact widget only when `ctx.mode === "tui"` (component factories ignored in RPC, no-op in print/json). Widget component caches lines by width, implements `render(width)`, `invalidate()`, optional `dispose()`, calls `invalidate()` + `tui.requestRender()` after state changes, uses `visibleWidth`/`truncateToWidth`, and returns a fresh lines array when content changes. There is no chain footer status entry (no `ctx.ui.setStatus` calls); the chain remains visible in system context and the source-aware widget header. Clear the widget and stop the 1 Hz tick on completion/shutdown (tick only during active run). Final responses are excluded from the widget and shown in the `run_chain` tool result box as timed success header + expandable Markdown output.
 - `before_agent_start`: do not return `systemPrompt` (replaces full prompt → cache miss); mutate `event.systemPromptOptions`: set `event.systemPromptOptions.sections["agent-chain"]` to the slim dynamic chain block (name/description, flow, numbered steps with agent descriptions, plus `orchestrator` body when configured). Static delegation/verification rules live in the tool's `promptGuidelines`. Skip injection when load failed.
 - Load failure: store error, `ctx.ui.notify(..., "error")` (no-op outside TUI/RPC), `run_chain` throws the clear error.
 
@@ -71,6 +77,9 @@
 - `chain-config.test.ts`: valid full parse, defaults, strict validation errors (unknown keys/enums/missing fields/malformed YAML), chain+step extension merge/dedupe, agent resolution (bundled/path/missing, slim frontmatter warn-ignore), extension/prompt-template path rules, flags splitting, discovery precedence (temp dirs: flag → trusted project → global → bundled), untrusted project fallback to global with warning / to bundled when no global, global parse error, global-relative agent/extension/prompt-template resolution, and `isProjectTrusted` gating. Index tests isolate `PI_CODING_AGENT_DIR` and cover global discovery end-to-end.
 - `spawn-args.test.ts`: argv for minimal + all options (`--no-mcp`, `--`, `--session-id`), append vs replace, model/reasoning fallbacks, chain extensions before step, flags verbatim, `$INPUT`/`$ORIGINAL` single-pass interpolation, `resolvePiInvocation` branches.
 - `child-supervisor.test.ts`: port existing supervisor tests (natural exit, abort, shutdown, SIGTERM→SIGKILL, idempotency, listener cleanup).
+- `run-state.test.ts`: step state creation/snapshot/output composition plus usage helper tests.
+- `step-runner.test.ts`: JSONL parser tests (`createJsonLineParser`).
+- `presentation.test.ts`: widget, tool-renderer, and system-prompt tests.
 - Optional `index.test.ts`: package layout/package.json assertions + fake-API registration check (flag, tool fields, before_agent_start mutates `systemPromptOptions.sections` and does not return `systemPrompt`).
 
 ## 7. Verify

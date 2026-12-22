@@ -18,6 +18,7 @@
 		"src/",
 		"agents/",
 		"README.md",
+		"example.agent-chain.yaml",
 		"LICENSE",
 		"spec/"
 	],

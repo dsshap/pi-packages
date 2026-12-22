@@ -8,14 +8,14 @@ import {
 	CONFIG_DIR_NAME,
 	type ExtensionAPI,
 	type ExtensionContext,
-	getMarkdownTheme,
+	getAgentDir,
 	type JsonAgentSessionEvent,
 	type Theme,
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { type Component, Markdown, Text, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { type Component, Text, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { type ChainDef, type ChainStep, loadChainConfig, type ParsedChain } from "../src/chain-config.js";
+import { type ChainDef, type ChainStep, type LoadedChainConfig, loadChainConfig } from "../src/chain-config.js";
 import { buildSpawnArgs, resolveModel, resolvePiInvocation } from "../src/spawn-args.js";
 
 const BUNDLED_AGENTS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "agents");
@@ -25,10 +25,7 @@ const GRACE_PERIOD_MS = 2000;
 const TICK_INTERVAL_MS = 1000;
 const MODEL_OUTPUT_MAX_CHARS = 8000;
 const MAX_STDERR_CHARS = 8000;
-const STREAM_TAIL_MAX_CHARS = 400;
-const WIDGET_THROTTLE_MS = 75;
 
-type LoadedChainConfig = ParsedChain & { sourcePath: string };
 type StepStatus = "pending" | "running" | "done" | "error";
 
 interface StepUsage {
@@ -57,7 +54,7 @@ interface StepState {
 	status: StepStatus;
 	elapsedMs: number;
 	startedAt?: number;
-	lastWork?: string;
+	contextTokens: number;
 	output?: string;
 	error?: string;
 	usage?: StepUsage;
@@ -68,6 +65,7 @@ interface StepDetails {
 	model?: string;
 	status: StepStatus;
 	elapsedMs: number;
+	contextTokens: number;
 	output?: string;
 	error?: string;
 	usage?: StepUsage;
@@ -123,29 +121,31 @@ function formatElapsed(ms: number): string {
 	return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
 }
 
+function formatTokens(n: number): string {
+	if (!Number.isFinite(n) || n <= 0) return "0";
+	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+	if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+	return `${n}`;
+}
+
+function formatTokenPair(used: number, limit: number): string {
+	const u = formatTokens(used);
+	const l = limit > 0 ? formatTokens(limit) : "?";
+	return `${u}/${l}`;
+}
+
+function ctrlOHint(theme: Theme, description: string): string {
+	return `${theme.fg("dim", "ctrl+o")} ${theme.fg("muted", description)}`;
+}
+
+function chainStatusPrefix(config: LoadedChainConfig): string {
+	return `Chain(${config.source}): ${config.chain.name}`;
+}
+
 function truncateModelOutput(text: string): string {
 	const notice = "\n\n... [truncated]";
 	if (text.length <= MODEL_OUTPUT_MAX_CHARS) return text;
 	return text.slice(0, MODEL_OUTPUT_MAX_CHARS - notice.length) + notice;
-}
-
-function lastNonEmptyLine(text: string): string {
-	let end = text.length;
-	while (end > 0) {
-		const newlineIndex = text.lastIndexOf("\n", end - 1);
-		const start = newlineIndex + 1;
-		const line = text.slice(start, end).trim();
-		if (line) return line;
-		if (newlineIndex < 0) break;
-		end = newlineIndex;
-	}
-	return "";
-}
-
-function streamTailFromText(text: string): string {
-	const newlineIndex = text.lastIndexOf("\n");
-	const segment = newlineIndex >= 0 ? text.slice(newlineIndex + 1) : text;
-	return segment.length > STREAM_TAIL_MAX_CHARS ? segment.slice(segment.length - STREAM_TAIL_MAX_CHARS) : segment;
 }
 
 function extractAssistantText(message: unknown): string {
@@ -226,6 +226,7 @@ function snapshotDetails(
 				agent: step.agent,
 				status: step.status,
 				elapsedMs: step.elapsedMs,
+				contextTokens: step.contextTokens,
 			};
 			if (step.model !== undefined) stepDetails.model = step.model;
 			if (step.output !== undefined) stepDetails.output = step.output;
@@ -300,27 +301,6 @@ function createJsonLineParser(onEvent: (event: JsonAgentSessionEvent) => void): 
 	};
 }
 
-function createCachedLinesComponent(key: string, build: (width: number) => string[]): Component {
-	let lastWidth = -1;
-	let lastKey = "";
-	let cachedLines: string[] = [];
-	return {
-		invalidate() {
-			lastWidth = -1;
-			lastKey = "";
-			cachedLines = [];
-		},
-		render(width: number): readonly string[] {
-			if (width !== lastWidth || key !== lastKey) {
-				lastWidth = width;
-				lastKey = key;
-				cachedLines = build(width);
-			}
-			return [...cachedLines];
-		},
-	};
-}
-
 function getResultText(result: AgentToolResult<RunChainDetails>): string {
 	if (!result || !Array.isArray(result.content)) return "";
 	const parts: string[] = [];
@@ -328,17 +308,6 @@ function getResultText(result: AgentToolResult<RunChainDetails>): string {
 		if (item.type === "text" && typeof item.text === "string") parts.push(item.text);
 	}
 	return parts.join("\n");
-}
-
-function renderMarkdownOutput(text: string, width: number, theme: Theme): readonly string[] {
-	try {
-		const markdown = new Markdown(text, 0, 0, getMarkdownTheme(), {
-			color: (content: string) => theme.fg("muted", content),
-		});
-		return markdown.render(width);
-	} catch {
-		return new Text(text, 0, 0).render(width);
-	}
 }
 
 // ── Child supervisor ─────────────────────────────────────────
@@ -441,7 +410,7 @@ export default function extension(pi: ExtensionAPI) {
 	let chainStartTime: number | null = null;
 	let chainElapsedMs: number | null = null;
 	let chainTickTimer: ReturnType<typeof setInterval> | null = null;
-	let pendingWidgetTimer: ReturnType<typeof setTimeout> | null = null;
+	let parentContextWindow = 0;
 	const activeSupervisors = new Set<ChildSupervisor>();
 	let shuttingDown = false;
 	let sessionGeneration = 0;
@@ -452,19 +421,11 @@ export default function extension(pi: ExtensionAPI) {
 		return Math.max(0, Date.now() - chainStartTime);
 	}
 
-	function clearPendingWidgetUpdate(): void {
-		if (pendingWidgetTimer !== null) {
-			clearTimeout(pendingWidgetTimer);
-			pendingWidgetTimer = null;
-		}
-	}
-
 	function stopTick(): void {
 		if (chainTickTimer !== null) {
 			clearInterval(chainTickTimer);
 			chainTickTimer = null;
 		}
-		clearPendingWidgetUpdate();
 	}
 
 	function startTick(): void {
@@ -483,21 +444,6 @@ export default function extension(pi: ExtensionAPI) {
 		if (shuttingDown || !widgetCtx) return;
 		if (generation !== undefined && sessionGeneration !== generation) return;
 		pushUpdate?.();
-	}
-
-	function scheduleWidgetUpdate(generation?: number): void {
-		if (shuttingDown || !widgetCtx) return;
-		if (generation !== undefined && sessionGeneration !== generation) return;
-		if (pendingWidgetTimer !== null) return;
-		pendingWidgetTimer = setTimeout(() => {
-			pendingWidgetTimer = null;
-			updateWidget(generation);
-		}, WIDGET_THROTTLE_MS);
-	}
-	function setChainStatus(text: string, generation?: number): void {
-		if (shuttingDown || !widgetCtx) return;
-		if (generation !== undefined && sessionGeneration !== generation) return;
-		widgetCtx.ui.setStatus(WIDGET_KEY, text);
 	}
 
 	function readSessionId(ctx: ExtensionContext): string | undefined {
@@ -522,6 +468,7 @@ export default function extension(pi: ExtensionAPI) {
 				flagValue,
 				bundledDir: BUNDLED_AGENTS_DIR,
 				configDirName: CONFIG_DIR_NAME,
+				agentDir: getAgentDir(),
 				isProjectTrusted: ctx.isProjectTrusted(),
 			});
 			configState = { status: "loaded", config, cwd: ctx.cwd };
@@ -538,8 +485,9 @@ export default function extension(pi: ExtensionAPI) {
 	}
 
 	function widgetKey(): string {
-		const chain = activeChain ?? (configState.status === "loaded" ? configState.config.chain : null);
-		const parts = [chain?.name ?? ""];
+		const loadedConfig = configState.status === "loaded" ? configState.config : null;
+		const chain = activeChain ?? loadedConfig?.chain ?? null;
+		const parts = [chain?.name ?? "", loadedConfig?.source ?? "", `window:${parentContextWindow}`];
 		if (chainElapsedMs !== null) {
 			parts.push(`frozen:${chainElapsedMs}`);
 		} else if (chainStartTime !== null) {
@@ -548,34 +496,36 @@ export default function extension(pi: ExtensionAPI) {
 		for (const state of stepStates) {
 			const liveElapsed =
 				state.status === "running" && state.startedAt !== undefined ? Math.max(0, Date.now() - state.startedAt) : state.elapsedMs;
-			parts.push(`${state.status}:${state.agent}:${state.displayName}:${liveElapsed}:${state.lastWork ?? ""}`);
+			parts.push(`${state.status}:${state.agent}:${state.displayName}:${liveElapsed}:${state.contextTokens}`);
 		}
 		return parts.join("|");
 	}
 
 	function buildWidgetLines(width: number, theme: Theme): string[] {
-		const chain = activeChain ?? (configState.status === "loaded" ? configState.config.chain : null);
+		const loadedConfig = configState.status === "loaded" ? configState.config : null;
+		const chain = loadedConfig?.chain ?? activeChain;
 		if (!chain) return [truncateToWidth(theme.fg("dim", "No active chain"), width)];
 		const totalElapsed = currentTotalElapsed();
-		const header = `${theme.fg("accent", theme.bold(chain.name))} ${theme.fg("dim", formatElapsed(totalElapsed))}`;
+		const headerName = loadedConfig ? `${chain.name} (${loadedConfig.source})` : chain.name;
+		const header = `${theme.fg("accent", theme.bold(headerName))} ${theme.fg("dim", formatElapsed(totalElapsed))}`;
 		const lines = [truncateToWidth(header, width)];
-		for (const state of stepStates) {
-			const bullet = statusBullet(state.status, theme);
-			const liveElapsed =
-				state.status === "running" && state.startedAt !== undefined ? Math.max(0, Date.now() - state.startedAt) : state.elapsedMs;
-			const elapsed = state.status === "pending" ? "" : formatElapsed(liveElapsed);
-			const label = `${bullet} ${state.displayName}`;
-			const elapsedStyled = theme.fg("dim", elapsed);
-			const elapsedWidth = visibleWidth(elapsedStyled);
-			const maxWorkWidth = width - visibleWidth(label) - elapsedWidth - 3;
-			let line = label;
-			if (state.lastWork && maxWorkWidth >= 8) {
-				const work = truncateToWidth(state.lastWork.replace(/\s+/g, " ").trim(), maxWorkWidth);
-				line = `${label} ${theme.fg("dim", work)}`;
-			}
-			const padding = Math.max(1, width - visibleWidth(line) - elapsedWidth);
-			line = `${line}${" ".repeat(padding)}${elapsedStyled}`;
-			lines.push(truncateToWidth(line, width));
+		const cells =
+			stepStates.length === 0
+				? chain.steps.map((step) => `${statusBullet("pending", theme)} ${displayAgentName(step.agentDef.name)}`)
+				: stepStates.map((state) => {
+						const bullet = statusBullet(state.status, theme);
+						const label = `${bullet} ${state.displayName}`;
+						if (state.status === "pending") return label;
+						const liveElapsed =
+							state.status === "running" && state.startedAt !== undefined
+								? Math.max(0, Date.now() - state.startedAt)
+								: state.elapsedMs;
+						const tokens = theme.fg("dim", formatTokenPair(state.contextTokens, parentContextWindow));
+						const elapsed = theme.fg("dim", formatElapsed(liveElapsed));
+						return `${label} ${tokens} ${elapsed}`;
+					});
+		if (cells.length > 0) {
+			lines.push(truncateToWidth(cells.join(theme.fg("muted", " │ ")), width));
 		}
 		return lines;
 	}
@@ -624,13 +574,14 @@ export default function extension(pi: ExtensionAPI) {
 		activeChain = null;
 		chainStartTime = null;
 		chainElapsedMs = null;
+		parentContextWindow = 0;
 		pushUpdate = null;
 		widgetCtx = ctx;
 		ctx.ui.setStatus(WIDGET_KEY, undefined);
 		ctx.ui.setWidget(WIDGET_KEY, undefined);
 		try {
 			const config = loadConfigForContext(ctx, { force: true });
-			ctx.ui.setStatus(WIDGET_KEY, `Chain: ${config.chain.name} (${config.chain.steps.length} steps)`);
+			ctx.ui.setStatus(WIDGET_KEY, `${chainStatusPrefix(config)} (${config.chain.steps.length})`);
 			if (ctx.mode === "tui") {
 				ctx.ui.setWidget(WIDGET_KEY, (tui: TUI, theme: Theme) => createWidgetComponent(tui, theme));
 			}
@@ -656,6 +607,7 @@ export default function extension(pi: ExtensionAPI) {
 		stepStates = [];
 		chainStartTime = null;
 		chainElapsedMs = null;
+		parentContextWindow = 0;
 		configState = { status: "unloaded" };
 	});
 
@@ -682,6 +634,11 @@ export default function extension(pi: ExtensionAPI) {
 			const chain = config.chain;
 			const generation = sessionGeneration;
 			const startedAt = Date.now();
+			const modelContextWindow = (ctx.model as { contextWindow?: number } | undefined)?.contextWindow;
+			parentContextWindow =
+				typeof modelContextWindow === "number" && Number.isFinite(modelContextWindow) && modelContextWindow > 0
+					? modelContextWindow
+					: 0;
 
 			activeChain = chain;
 			stepStates = chain.steps.map((step): StepState => {
@@ -690,6 +647,7 @@ export default function extension(pi: ExtensionAPI) {
 					displayName: displayAgentName(step.agentDef.name),
 					status: "pending",
 					elapsedMs: 0,
+					contextTokens: 0,
 				};
 				const model = resolveModel(step.model, ctx.model);
 				if (model !== undefined) state.model = model;
@@ -721,7 +679,6 @@ export default function extension(pi: ExtensionAPI) {
 
 			try {
 				updateWidget(generation);
-				setChainStatus(`Chain: ${chain.name} — 0/${stepStates.length}`, generation);
 				emitPartial();
 
 				for (let index = 0; index < chain.steps.length; index++) {
@@ -748,12 +705,11 @@ export default function extension(pi: ExtensionAPI) {
 					state.status = "running";
 					state.startedAt = Date.now();
 					state.elapsedMs = 0;
-					state.lastWork = undefined;
+					state.contextTokens = 0;
 					state.output = undefined;
 					state.error = undefined;
 
 					updateWidget(generation);
-					setChainStatus(`Chain: ${chain.name} — step ${index + 1}/${chain.steps.length}: ${state.displayName}`, generation);
 					emitPartial();
 
 					let stepError: string | undefined;
@@ -762,7 +718,6 @@ export default function extension(pi: ExtensionAPI) {
 					let stderr = "";
 					let lastAssistantText = "";
 					const streamedChunks: string[] = [];
-					let streamedTail = "";
 					let latestProvider: string | undefined;
 					let latestModel: string | undefined;
 					let latestStopReason: string | undefined;
@@ -770,23 +725,12 @@ export default function extension(pi: ExtensionAPI) {
 					let hasUsage = false;
 					const aggregatedUsage = createEmptyUsage();
 
-					const updateLastWorkFromTail = () => {
-						const candidate = lastNonEmptyLine(streamedTail);
-						if (candidate && candidate !== state.lastWork) {
-							state.lastWork = candidate;
-							scheduleWidgetUpdate(generation);
-						}
-					};
-
 					const handleEvent = (event: JsonAgentSessionEvent) => {
 						switch (event.type) {
 							case "message_start": {
 								const message = event.message as { role?: string };
 								if (message.role === "assistant") {
 									streamedChunks.length = 0;
-									streamedTail = "";
-									state.lastWork = undefined;
-									updateWidget(generation);
 								}
 								break;
 							}
@@ -794,32 +738,11 @@ export default function extension(pi: ExtensionAPI) {
 								const assistantEvent = event.assistantMessageEvent;
 								if (assistantEvent.type === "text_delta") {
 									const delta = assistantEvent.delta ?? "";
-									if (delta) {
-										streamedChunks.push(delta);
-										const lastNewline = delta.lastIndexOf("\n");
-										streamedTail = lastNewline >= 0 ? delta.slice(lastNewline + 1) : streamedTail + delta;
-										if (streamedTail.length > STREAM_TAIL_MAX_CHARS) {
-											streamedTail = streamedTail.slice(streamedTail.length - STREAM_TAIL_MAX_CHARS);
-										}
-										updateLastWorkFromTail();
-									}
+									if (delta) streamedChunks.push(delta);
 								} else if (assistantEvent.type === "text_end") {
 									const content = assistantEvent.content ?? "";
 									streamedChunks.length = 0;
 									if (content) streamedChunks.push(content);
-									streamedTail = streamTailFromText(content);
-									const candidate = lastNonEmptyLine(content);
-									if (candidate && candidate !== state.lastWork) {
-										state.lastWork = candidate;
-										scheduleWidgetUpdate(generation);
-									}
-								}
-								break;
-							}
-							case "tool_execution_start": {
-								if (typeof event.toolName === "string" && event.toolName.length > 0 && state.lastWork !== event.toolName) {
-									state.lastWork = event.toolName;
-									scheduleWidgetUpdate(generation);
 								}
 								break;
 							}
@@ -836,6 +759,11 @@ export default function extension(pi: ExtensionAPI) {
 								if (message.role === "assistant") {
 									const messageText = extractAssistantText(message);
 									if (messageText) lastAssistantText = messageText;
+									const usageRecord =
+										message.usage && typeof message.usage === "object" ? (message.usage as Record<string, unknown>) : undefined;
+									state.contextTokens = usageRecord
+										? finiteNumber(usageRecord.input) + finiteNumber(usageRecord.cacheRead) + finiteNumber(usageRecord.cacheWrite)
+										: 0;
 									if (message.usage && typeof message.usage === "object") {
 										addUsage(aggregatedUsage, message.usage);
 										hasUsage = true;
@@ -1026,9 +954,6 @@ export default function extension(pi: ExtensionAPI) {
 
 				if (sessionGeneration === generation && !shuttingDown) {
 					updateWidget(generation);
-					if (widgetCtx) {
-						widgetCtx.ui.setStatus(WIDGET_KEY, `Chain: ${chain.name} — ${finalStatus} in ${formatElapsed(elapsedMs)}`);
-					}
 				}
 			}
 
@@ -1041,78 +966,63 @@ export default function extension(pi: ExtensionAPI) {
 		renderCall(args, theme, context) {
 			const task = typeof args?.task === "string" ? args.task : "";
 			const chainName = activeChain?.name ?? (configState.status === "loaded" ? configState.config.chain.name : "?");
-			const title = `${theme.fg("toolTitle", theme.bold(TOOL_NAME))} ${theme.fg("accent", chainName)}`;
+			const title = `${theme.fg("toolTitle", theme.bold(`${TOOL_NAME} `))}${theme.fg("accent", chainName)}`;
+			const expanded = context.expanded;
+			const hint = ctrlOHint(theme, expanded ? "collapse" : "full prompt");
 			return {
 				invalidate() {},
 				render(width: number): readonly string[] {
-					if (context.expanded) {
-						const lines = [truncateToWidth(title, width)];
-						const taskText = new Text(theme.fg("muted", task || "(empty)"), 0, 0);
-						for (const line of taskText.render(width)) lines.push(truncateToWidth(line, width));
-						return lines;
+					const hintWidth = visibleWidth(hint);
+					const hintLine = `${" ".repeat(Math.max(0, width - hintWidth))}${truncateToWidth(hint, width)}`;
+					if (expanded) {
+						const prompt = new Text(theme.fg("muted", task || "(empty)"), 0, 0);
+						return [
+							truncateToWidth(title, width),
+							hintLine,
+							truncateToWidth(theme.fg("dim", "Task prompt:"), width),
+							"",
+							...prompt.render(width).map((line) => truncateToWidth(line, width)),
+						];
 					}
 					const preview = task.length > 60 ? `${task.slice(0, 57)}...` : task;
-					return [truncateToWidth(`${title}${theme.fg("dim", " — ")}${theme.fg("muted", preview)}`, width)];
+					const header = `${title}${theme.fg("dim", " — ")}${theme.fg("muted", preview)}`;
+					return [truncateToWidth(header, width), hintLine];
 				},
 			};
 		},
-		renderResult(result, options, theme) {
+		renderResult(result, _options, theme, context) {
 			const details = result.details as RunChainDetails | undefined;
-			const fallbackText = getResultText(result);
-			if (!details) return new Text(fallbackText, 0, 0);
-
-			if (options.isPartial || details.status === "running") {
-				const key = `partial|${details.chain ?? ""}|${details.elapsedMs ?? ""}|${JSON.stringify(details.steps ?? [])}`;
-				return createCachedLinesComponent(key, (width) => {
-					const chainName = details.chain ?? "chain";
-					const elapsed = details.elapsedMs !== undefined ? ` ${formatElapsed(details.elapsedMs)}` : "";
-					const header = `${theme.fg("accent", `◆ ${chainName}`)}${theme.fg("dim", ` running${elapsed}`)}`;
+			const isError = result.isError === true || context?.isError === true || details?.status === "error";
+			if (!isError) {
+				return {
+					invalidate() {},
+					render(): readonly string[] {
+						return [];
+					},
+				};
+			}
+			const chainName =
+				details?.chain ??
+				activeChain?.name ??
+				(configState.status === "loaded" ? configState.config.chain.name : undefined) ??
+				"chain";
+			const header = `${theme.fg("error", `✗ ${chainName}`)}${theme.fg("dim", " error")}`;
+			const errorMessage = (details?.error ?? "").trim();
+			const fallbackText = getResultText(result).trim();
+			const message = errorMessage || fallbackText;
+			return {
+				invalidate() {},
+				render(width: number): readonly string[] {
 					const lines = [truncateToWidth(header, width)];
-					const steps = Array.isArray(details.steps) ? details.steps : [];
-					for (const step of steps) {
-						const bullet = statusBullet(step.status, theme);
-						const label = `${bullet} ${displayAgentName(step.agent)}`;
-						const elapsedText = step.status === "pending" ? "" : formatElapsed(step.elapsedMs);
-						const elapsedStyled = theme.fg("dim", elapsedText);
-						const padding = Math.max(1, width - visibleWidth(label) - visibleWidth(elapsedStyled));
-						lines.push(truncateToWidth(`${label}${" ".repeat(padding)}${elapsedStyled}`, width));
+					if (message) {
+						const bounded = truncateModelOutput(message);
+						const errorText = bounded.startsWith("Error:") ? bounded : `Error: ${bounded}`;
+						const errorComponent = new Text(theme.fg("error", errorText), 0, 0);
+						for (const line of errorComponent.render(width)) lines.push(truncateToWidth(line, width));
 					}
 					return lines;
-				});
-			}
-
-			const key = `final|${details.status}|${details.chain ?? ""}|${details.elapsedMs ?? ""}|${details.error ?? ""}|${details.fullOutput ?? ""}|${options.expanded ? "1" : "0"}`;
-			return createCachedLinesComponent(key, (width) => {
-				const done = details.status === "done";
-				const color = done ? "success" : "error";
-				const icon = done ? "✓" : "✗";
-				const statusLabel = done ? "done" : "error";
-				const chainName = details.chain ?? "chain";
-				const header = `${theme.fg(color, `${icon} ${chainName}`)}${theme.fg("dim", ` ${statusLabel} ${formatElapsed(details.elapsedMs ?? 0)}`)}`;
-				const lines = [truncateToWidth(header, width)];
-				if (options.expanded && Array.isArray(details.steps) && details.steps.length > 0) {
-					for (const step of details.steps) {
-						const bullet = statusBullet(step.status, theme);
-						const label = `${bullet} ${displayAgentName(step.agent)} ${theme.fg("dim", formatElapsed(step.elapsedMs))}`;
-						lines.push(truncateToWidth(label, width));
-					}
-				}
-				const errorText = (details.error ?? "").trim();
-				if (errorText) {
-					const boundedError = truncateModelOutput(errorText);
-					const errorComponent = new Text(theme.fg("error", `Error: ${boundedError}`), 0, 0);
-					for (const line of errorComponent.render(width)) lines.push(truncateToWidth(line, width));
-				}
-				const output = (details.fullOutput ?? "").trim();
-				if (output && output !== errorText && !errorText.includes(output)) {
-					lines.push(truncateToWidth(theme.fg("dim", "Final output:"), width));
-					const truncated = truncateModelOutput(output);
-					const rendered =
-						truncated.length <= 500 ? new Text(truncated, 0, 0).render(width) : renderMarkdownOutput(truncated, width, theme);
-					for (const line of rendered) lines.push(truncateToWidth(line, width));
-				}
-				return lines;
-			});
+				},
+			};
 		},
 	};
 

@@ -115,12 +115,76 @@ describe("bundled default chain", () => {
 				cwd: tempDir,
 				bundledDir: AGENTS_DIR,
 				configDirName: CONFIG_DIR_NAME,
+				agentDir: join(tempDir, "agent"),
 				isProjectTrusted,
 			});
 			expect(result.sourcePath).toBe(bundledPath);
+			expect(result.source).toBe("bundled");
 			expect(result.chain.name).toBe("plan-build-review");
 			expect(result.chain.steps).toHaveLength(3);
 			expect(result.warnings).toEqual([]);
+		}
+	});
+});
+
+describe("example config", () => {
+	it("parses example.agent-chain.yaml with all supported settings", () => {
+		const examplePath = join(PACKAGE_ROOT, "example.agent-chain.yaml");
+		const raw = readFileSync(examplePath, "utf8");
+		const parsed = parseChainYaml(raw, examplePath, { bundledDir: AGENTS_DIR });
+		expect(parsed.warnings).toEqual([]);
+
+		const { chain } = parsed;
+		expect(chain.name).toBe("example-plan-build-review");
+		expect(chain.description.trim().length).toBeGreaterThan(0);
+		expect(chain.orchestrator).toBe("planner");
+		expect(chain.orchestratorAgent?.sourcePath).toBe(join(AGENTS_DIR, "planner.md"));
+		expect(chain.extensions).toEqual(["npm:@langchain/langsmith-pi-extension"]);
+		expect(chain.steps).toHaveLength(3);
+
+		const [planner, builder, reviewer] = chain.steps;
+		expect(planner.agentDef.name).toBe("planner");
+		expect(planner.systemPrompt).toBe("append");
+		expect(planner.model).toBe("anthropic/claude-opus-4-7");
+		expect(planner.reasoning).toBe("high");
+		expect(planner.tools).toBe("read,grep,find,ls");
+		expect(planner.excludeTools).toBe("bash,write");
+		expect(planner.noBuiltinTools).toBe(false);
+		expect(planner.extensions).toEqual(["npm:@langchain/langsmith-pi-extension", "npm:@example/step-extension"]);
+		expect(planner.promptTemplates).toEqual(["npm:@example/pi-prompts"]);
+		expect(planner.flags).toEqual(["--tag", "example", "--note", "quoted value"]);
+
+		expect(builder.agentDef.name).toBe("builder");
+		expect(builder.systemPrompt).toBe("replace");
+		expect(builder.model).toBeUndefined();
+		expect(builder.reasoning).toBe("max");
+		expect(builder.tools).toBe("read,write,edit,bash,grep,find,ls");
+		expect(builder.excludeTools).toBeUndefined();
+		expect(builder.noBuiltinTools).toBe(true);
+		expect(builder.flags).toEqual(["--tag", "example", "--note", "quoted value"]);
+
+		expect(reviewer.agentDef.name).toBe("code-reviewer");
+		expect(reviewer.reasoning).toBe("max");
+		expect(reviewer.tools).toBe("read,bash,grep,find,ls");
+
+		for (const key of [
+			"name",
+			"description",
+			"orchestrator",
+			"extensions",
+			"steps",
+			"agent",
+			"prompt",
+			"system-prompt",
+			"model",
+			"reasoning",
+			"tools",
+			"exclude-tools",
+			"no-builtin-tools",
+			"prompt-templates",
+			"flags",
+		]) {
+			expect(raw).toContain(key);
 		}
 	});
 });

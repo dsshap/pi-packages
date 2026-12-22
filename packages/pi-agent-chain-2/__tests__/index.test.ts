@@ -19,6 +19,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 const spawnMock = vi.mocked(spawn);
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const ENV_AGENT_DIR = "PI_CODING_AGENT_DIR";
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 
@@ -43,9 +44,10 @@ interface CapturedTool {
 	) => Promise<{ content: Array<{ type: string; text?: string }>; details?: unknown; isError?: boolean }>;
 	renderCall: (args: { task: string }, theme: Theme, context: { expanded: boolean }) => Component;
 	renderResult: (
-		result: { content: Array<{ type: string; text?: string }>; details?: unknown },
+		result: { content: Array<{ type: string; text?: string }>; details?: unknown; isError?: boolean },
 		options: { expanded: boolean; isPartial: boolean },
 		theme: Theme,
+		context: ToolRendererContext,
 	) => Component;
 }
 
@@ -76,7 +78,41 @@ const FAKE_THEME = {
 	strikethrough: (text: string) => text,
 } as unknown as Theme;
 
+interface ToolRendererContext {
+	expanded: boolean;
+	isPartial: boolean;
+	isError: boolean;
+}
+
+function makeRenderContext(overrides: Partial<ToolRendererContext> = {}): ToolRendererContext {
+	return {
+		expanded: false,
+		isPartial: false,
+		isError: false,
+		...overrides,
+	};
+}
+
+function renderPiResult(
+	tool: CapturedTool,
+	payload: { content: Array<{ type: string; text?: string }>; details?: unknown },
+	overrides: { expanded?: boolean; isPartial?: boolean; isError?: boolean } = {},
+	width = 80,
+): readonly string[] {
+	const options = { expanded: overrides.expanded ?? false, isPartial: overrides.isPartial ?? false };
+	return tool
+		.renderResult(
+			{ content: payload.content, details: payload.details },
+			options,
+			FAKE_THEME,
+			makeRenderContext({ ...options, isError: overrides.isError ?? false }),
+		)
+		.render(width);
+}
+
 let root: string;
+let agentDir: string;
+let previousAgentDir: string | undefined;
 
 function makeFakePi(flagValue?: string): FakePi {
 	const tools: Record<string, unknown>[] = [];
@@ -110,7 +146,7 @@ function makeFakeCtx(options: {
 	mode?: ExtensionContext["mode"];
 	hasUI?: boolean;
 	trusted?: boolean;
-	model?: { provider: string; id: string };
+	model?: { provider: string; id: string; contextWindow?: number };
 	thinkingLevel?: string;
 	sessionId?: string;
 }): FakeCtxResult {
@@ -279,7 +315,10 @@ function firstTool(fake: FakePi): CapturedTool {
 }
 
 beforeEach(() => {
+	previousAgentDir = process.env[ENV_AGENT_DIR];
 	root = mkdtempSync(join(tmpdir(), "pi-chain-ext-"));
+	agentDir = join(root, "agent");
+	process.env[ENV_AGENT_DIR] = agentDir;
 	spawnMock.mockReset();
 });
 
@@ -287,6 +326,11 @@ afterEach(() => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
 	delete process.env.PI_CHAIN_TEST_ENV;
+	if (previousAgentDir === undefined) {
+		delete process.env[ENV_AGENT_DIR];
+	} else {
+		process.env[ENV_AGENT_DIR] = previousAgentDir;
+	}
 	rmSync(root, { recursive: true, force: true });
 });
 
@@ -358,6 +402,47 @@ describe("extension registration and tool shape", () => {
 });
 
 describe("session lifecycle, prompt injection, and warnings", () => {
+	it("loads global config with relative agents when no project config exists", async () => {
+		const projectDir = join(root, "empty-project");
+		mkdirSync(projectDir, { recursive: true });
+		const globalExtDir = join(agentDir, "extensions");
+		const globalAgentsDir = join(globalExtDir, "agents");
+		mkdirSync(globalAgentsDir, { recursive: true });
+		writeFileSync(
+			join(globalAgentsDir, "custom.md"),
+			agentMarkdown("custom-agent", "Custom global body", "Runs globally"),
+			"utf8",
+		);
+		writeFileSync(
+			join(globalExtDir, "agent-chain.yaml"),
+			["name: global-chain", "steps:", "  - agent: ./agents/custom.md", '    prompt: "Do $INPUT"', ""].join("\n"),
+			"utf8",
+		);
+		const fake = makeFakePi();
+		extension(fake.pi);
+		const { ctx, notify, setStatus } = makeFakeCtx({ cwd: projectDir, mode: "tui", trusted: true });
+		await fake.handlers.session_start?.[0]?.({ type: "session_start", reason: "startup" }, ctx);
+
+		expect(notify).not.toHaveBeenCalledWith(expect.anything(), "error");
+		expect(notify).not.toHaveBeenCalledWith(expect.anything(), "warning");
+		expect(setStatus).toHaveBeenCalledWith("agent-chain", "Chain(global): global-chain (1)");
+
+		const sections: Record<string, string> = {};
+		await fake.handlers.before_agent_start?.[0]?.(
+			{
+				type: "before_agent_start",
+				messageType: "user",
+				prompt: "do the work",
+				systemPrompt: "BASE",
+				systemPromptOptions: { sections },
+			},
+			ctx,
+		);
+		expect(sections["agent-chain"]).toContain("## Agent Chain: global-chain");
+		expect(sections["agent-chain"]).toContain("Custom Agent");
+		expect(sections["agent-chain"]).toContain("Runs globally");
+	});
+
 	it("loads trusted project config, mounts widget, injects system prompt, and reloads on a new session", async () => {
 		const projectDir = join(root, "project");
 		writeProjectChain(projectDir);
@@ -373,7 +458,7 @@ describe("session lifecycle, prompt injection, and warnings", () => {
 
 		expect(notify).not.toHaveBeenCalledWith(expect.anything(), "error");
 		expect(setStatus).toHaveBeenCalledWith("agent-chain", undefined);
-		expect(setStatus).toHaveBeenCalledWith("agent-chain", "Chain: test-chain (2 steps)");
+		expect(setStatus).toHaveBeenCalledWith("agent-chain", "Chain(project): test-chain (2)");
 		const factoryCall = setWidget.mock.calls.find((call) => typeof call[1] === "function");
 		expect(factoryCall).toBeDefined();
 		const factory = factoryCall?.[1] as (tui: TUI, theme: Theme) => Component & { dispose?: () => void };
@@ -382,7 +467,7 @@ describe("session lifecycle, prompt injection, and warnings", () => {
 		const lines = component.render(80);
 		expect(Array.isArray(lines)).toBe(true);
 		expect(lines.length).toBeGreaterThan(0);
-		expect(lines.join("\n")).toContain("test-chain");
+		expect(lines.join("\n")).toContain("test-chain (project)");
 		component.invalidate();
 		expect(component.render(80).length).toBeGreaterThan(0);
 		expect(typeof component.dispose).toBe("function");
@@ -574,7 +659,7 @@ describe("session lifecycle, prompt injection, and warnings", () => {
 		await fake.handlers.session_start?.[0]?.({ type: "session_start", reason: "new" }, ctxBKit.ctx);
 		expect(ctxBKit.setWidget).toHaveBeenNthCalledWith(1, "agent-chain", undefined);
 		expect(ctxBKit.setStatus).toHaveBeenNthCalledWith(1, "agent-chain", undefined);
-		expect(ctxBKit.setStatus).toHaveBeenCalledWith("agent-chain", "Chain: beta-chain (2 steps)");
+		expect(ctxBKit.setStatus).toHaveBeenCalledWith("agent-chain", "Chain(project): beta-chain (2)");
 		expect(ctxBKit.setWidget).toHaveBeenCalledWith("agent-chain", expect.any(Function));
 		const factoryB = widgetFactoryFrom(ctxBKit.setWidget);
 		const componentB = factoryB(tui, FAKE_THEME);
@@ -607,7 +692,7 @@ describe("session lifecycle, prompt injection, and warnings", () => {
 		);
 		const ctxB2Kit = makeFakeCtx({ cwd: projectB, mode: "tui", trusted: true });
 		await fake.handlers.session_start?.[0]?.({ type: "session_start", reason: "reload" }, ctxB2Kit.ctx);
-		expect(ctxB2Kit.setStatus).toHaveBeenCalledWith("agent-chain", "Chain: gamma-chain (1 steps)");
+		expect(ctxB2Kit.setStatus).toHaveBeenCalledWith("agent-chain", "Chain(project): gamma-chain (1)");
 		const sectionsGamma: Record<string, string> = {};
 		await fake.handlers.before_agent_start?.[0]?.(
 			{
@@ -632,82 +717,128 @@ describe("tool renderers", () => {
 		}
 	}
 
-	it("renders renderCall collapsed and expanded within width", () => {
-		const fake = makeFakePi();
-		extension(fake.pi);
-		const tool = firstTool(fake);
-		const longTask = "x".repeat(120);
+	it("renders renderCall as a prompt-only row with ctrl+o hints and right alignment", async () => {
+		const projectDir = join(root, "render-call-project");
+		writeCustomProject(
+			projectDir,
+			["name: render-chain", "steps:", "  - agent: ./planner.md", '    prompt: "Do $INPUT"'],
+			[{ name: "planner", description: "Plans", body: "Planner body" }],
+		);
+		const { tool } = await setupLoadedProject(projectDir);
+		const longTask = `First line of the task ${"x".repeat(120)}`;
+
 		const collapsed = tool.renderCall({ task: longTask }, FAKE_THEME, { expanded: false });
 		expect(typeof collapsed.invalidate).toBe("function");
-		const collapsedLines = collapsed.render(50);
-		expect(collapsedLines.length).toBeGreaterThan(0);
-		expect(collapsedLines.join("\n")).toContain("run_chain");
-		expectLinesWithinWidth(collapsedLines, 50);
+		const collapsedWidth = 120;
+		const collapsedLines = collapsed.render(collapsedWidth);
+		expect(collapsedLines).toHaveLength(2);
+		expect(collapsedLines[0]).toContain("run_chain");
+		expect(collapsedLines[0]).toContain("render-chain");
+		expect(collapsedLines[0]).toContain(" — ");
+		expect(collapsedLines[0]).toContain(`${longTask.slice(0, 57)}...`);
+		expect(collapsedLines[0]).not.toContain(longTask);
+		expect(collapsedLines.join("\n")).toContain("ctrl+o full prompt");
+		expect(collapsedLines[1].endsWith("ctrl+o full prompt")).toBe(true);
+		expect(collapsedLines[1].startsWith(" ")).toBe(true);
+		expect(visibleWidth(collapsedLines[1])).toBe(collapsedWidth);
+		expectLinesWithinWidth(collapsedLines, collapsedWidth);
+		const narrowCollapsed = collapsed.render(40);
+		expect(narrowCollapsed).toHaveLength(2);
+		expectLinesWithinWidth(narrowCollapsed, 40);
 
 		const expanded = tool.renderCall({ task: longTask }, FAKE_THEME, { expanded: true });
-		const expandedLines = expanded.render(50);
-		expect(expandedLines.length).toBeGreaterThan(1);
-		expect(expandedLines.join("\n")).toContain("run_chain");
-		expectLinesWithinWidth(expandedLines, 50);
+		const expandedWidth = 40;
+		const expandedLines = expanded.render(expandedWidth);
+		expect(expandedLines.length).toBeGreaterThan(4);
+		expect(expandedLines[0]).toContain("run_chain");
+		expect(expandedLines[0]).toContain("render-chain");
+		expect(expandedLines[1].endsWith("ctrl+o collapse")).toBe(true);
+		expect(expandedLines[1].startsWith(" ")).toBe(true);
+		expect(visibleWidth(expandedLines[1])).toBe(expandedWidth);
+		expect(expandedLines[2]).toBe("Task prompt:");
+		expect(expandedLines[3]).toBe("");
+		const promptBody = expandedLines.slice(4).join("\n");
+		expect(promptBody).toContain("First line of the task");
+		expect(expandedLines.join("\n")).not.toContain("ctrl+o full prompt");
+		expectLinesWithinWidth(expandedLines, expandedWidth);
 	});
 
-	it("renders renderResult for missing details, partial, done, and error results", () => {
-		const fake = makeFakePi();
-		extension(fake.pi);
-		const tool = firstTool(fake);
+	it("keeps expanded renderCall lines within a width narrower than the Task prompt label", async () => {
+		const projectDir = join(root, "render-call-narrow-project");
+		writeCustomProject(
+			projectDir,
+			["name: narrow-render-chain", "steps:", "  - agent: ./planner.md", '    prompt: "Do $INPUT"'],
+			[{ name: "planner", description: "Plans", body: "Planner body" }],
+		);
+		const { tool } = await setupLoadedProject(projectDir);
+		const expanded = tool.renderCall({ task: "A task prompt that wraps across narrow lines" }, FAKE_THEME, {
+			expanded: true,
+		});
+		const width = 8;
+		const lines = expanded.render(width);
+		expect(lines.length).toBeGreaterThan(4);
+		expect(lines[2]).not.toBe("Task prompt:");
+		expect(lines.join("\n")).toContain("Task");
+		expect(lines.join("\n")).toContain("A task");
+		expectLinesWithinWidth(lines, width);
+	});
+
+	it("renders empty result bodies unless the result failed, with compact error fallback", async () => {
+		const projectDir = join(root, "render-result-project");
+		writeCustomProject(
+			projectDir,
+			["name: result-chain", "steps:", "  - agent: ./planner.md", '    prompt: "Do $INPUT"'],
+			[{ name: "planner", description: "Plans", body: "Planner body" }],
+		);
+		const { tool } = await setupLoadedProject(projectDir);
 
 		const missing = tool.renderResult(
-			{ content: [{ type: "text", text: "fallback output" }], details: undefined },
+			{ content: [{ type: "text", text: "successful output text" }], details: undefined },
 			{ expanded: false, isPartial: false },
 			FAKE_THEME,
+			makeRenderContext(),
 		);
-		expect(missing.render(80).join("\n")).toContain("fallback output");
+		expect(missing.render(80)).toEqual([]);
 
 		const partialDetails = {
-			chain: "test-chain",
+			chain: "result-chain",
 			task: "do work",
 			status: "running",
 			elapsedMs: 1500,
 			steps: [
-				{ agent: "planner", status: "running", elapsedMs: 1500 },
-				{ agent: "builder", status: "pending", elapsedMs: 0 },
+				{ agent: "planner", status: "running", elapsedMs: 1500, contextTokens: 10 },
+				{ agent: "builder", status: "pending", elapsedMs: 0, contextTokens: 0 },
 			],
 		};
 		const partial = tool.renderResult(
-			{ content: [{ type: "text", text: "Running chain: test-chain" }], details: partialDetails },
+			{ content: [{ type: "text", text: "Running chain: result-chain" }], details: partialDetails },
 			{ expanded: false, isPartial: true },
 			FAKE_THEME,
+			makeRenderContext({ isPartial: true }),
 		);
-		const partialLines = partial.render(70);
-		expect(partialLines.join("\n")).toContain("test-chain");
-		expect(partialLines.join("\n")).toContain("Planner");
-		expect(partialLines.join("\n")).toContain("Builder");
-		expectLinesWithinWidth(partialLines, 70);
+		expect(partial.render(70)).toEqual([]);
 
 		const doneDetails = {
-			chain: "test-chain",
+			chain: "result-chain",
 			task: "do work",
 			status: "done",
 			elapsedMs: 2500,
 			fullOutput: "Final result output",
 			steps: [
-				{ agent: "planner", status: "done", elapsedMs: 1000, output: "Plan" },
-				{ agent: "builder", status: "done", elapsedMs: 1500, output: "Final result output" },
+				{ agent: "planner", status: "done", elapsedMs: 1000, contextTokens: 10, output: "Plan" },
+				{ agent: "builder", status: "done", elapsedMs: 1500, contextTokens: 20, output: "Final result output" },
 			],
 		};
 		const done = tool.renderResult(
 			{ content: [{ type: "text", text: "summary\n\nFinal result output" }], details: doneDetails },
 			{ expanded: false, isPartial: false },
 			FAKE_THEME,
+			makeRenderContext(),
 		);
-		const doneLines = done.render(80);
-		expect(doneLines.join("\n")).toContain("test-chain");
-		expect(doneLines.join("\n")).toContain("done");
-		expect(doneLines.join("\n")).toContain("Final result output");
-		expectLinesWithinWidth(doneLines, 80);
+		expect(done.render(80)).toEqual([]);
 
 		const errorDetails = {
-			chain: "test-chain",
+			chain: "result-chain",
 			task: "do work",
 			status: "error",
 			elapsedMs: 500,
@@ -718,6 +849,7 @@ describe("tool renderers", () => {
 					agent: "planner",
 					status: "error",
 					elapsedMs: 500,
+					contextTokens: 10,
 					error: "Agent exited with code 1",
 					output: "partial failure evidence",
 				},
@@ -727,16 +859,20 @@ describe("tool renderers", () => {
 			{ content: [{ type: "text", text: "summary\n\nFailed" }], details: errorDetails },
 			{ expanded: false, isPartial: false },
 			FAKE_THEME,
+			makeRenderContext(),
 		);
 		const failedLines = failed.render(80);
-		expect(failedLines.join("\n")).toContain("test-chain");
-		expect(failedLines.join("\n")).toContain("error");
-		expect(failedLines.join("\n")).toContain("Agent exited with code 1");
-		expect(failedLines.join("\n")).toContain("partial failure evidence");
+		const failedText = failedLines.join("\n");
+		expect(failedText).toContain("result-chain");
+		expect(failedText).toContain("error");
+		expect(failedText).toContain("Agent exited with code 1");
+		expect(failedText).not.toContain("partial failure evidence");
+		expect(failedText).not.toContain("Planner");
+		expect(failedText).not.toContain("Final output:");
 		expectLinesWithinWidth(failedLines, 80);
 
 		const duplicateDetails = {
-			chain: "test-chain",
+			chain: "result-chain",
 			task: "do work",
 			status: "error",
 			elapsedMs: 500,
@@ -747,6 +883,7 @@ describe("tool renderers", () => {
 					agent: "planner",
 					status: "error",
 					elapsedMs: 500,
+					contextTokens: 10,
 					error: "Error: same failure message",
 					output: "same failure message",
 				},
@@ -756,10 +893,76 @@ describe("tool renderers", () => {
 			{ content: [{ type: "text", text: "summary" }], details: duplicateDetails },
 			{ expanded: false, isPartial: false },
 			FAKE_THEME,
+			makeRenderContext(),
 		);
 		const duplicateText = duplicate.render(80).join("\n");
 		expect(duplicateText.match(/same failure message/g)?.length).toBe(1);
 		expect(duplicateText).not.toContain("Final output:");
+
+		const missingDetailsError = tool.renderResult(
+			{ content: [{ type: "text", text: "model fallback failure" }], details: undefined, isError: true },
+			{ expanded: false, isPartial: false },
+			FAKE_THEME,
+			makeRenderContext(),
+		);
+		const missingErrorLines = missingDetailsError.render(50);
+		expect(missingErrorLines.join("\n")).toContain("model fallback failure");
+		expect(missingErrorLines.join("\n")).toContain("result-chain");
+		expectLinesWithinWidth(missingErrorLines, 50);
+
+		const incompleteError = tool.renderResult(
+			{ content: [{ type: "text", text: "incomplete details failure" }], details: { status: "error" }, isError: true },
+			{ expanded: false, isPartial: false },
+			FAKE_THEME,
+			makeRenderContext(),
+		);
+		expect(incompleteError.render(80).join("\n")).toContain("incomplete details failure");
+
+		const isErrorFlag = tool.renderResult(
+			{
+				content: [{ type: "text", text: "flagged error" }],
+				details: doneDetails,
+				isError: true,
+			},
+			{ expanded: false, isPartial: false },
+			FAKE_THEME,
+			makeRenderContext(),
+		);
+		expect(isErrorFlag.render(80).join("\n")).toContain("flagged error");
+
+		const hostMarkedError = renderPiResult(
+			tool,
+			{ content: [{ type: "text", text: "host marked fallback text" }], details: {} },
+			{ isError: true },
+		);
+		expect(hostMarkedError.length).toBeGreaterThan(0);
+		const hostMarkedText = hostMarkedError.join("\n");
+		expect(hostMarkedText).toContain("✗ result-chain error");
+		expect(hostMarkedText).toContain("host marked fallback text");
+	});
+
+	it("renders configuration load failures marked by the host as errors", async () => {
+		const projectDir = join(root, "render-config-error-project");
+		const agentsDir = join(projectDir, CONFIG_DIR_NAME, "agents");
+		mkdirSync(agentsDir, { recursive: true });
+		writeFileSync(join(agentsDir, "agent-chain.yaml"), "bogus: true\nsteps:\n  - agent: ./missing.md\n    prompt: hi\n", "utf8");
+		const { tool, ctx } = await setupLoadedProject(projectDir);
+
+		let thrown: unknown;
+		try {
+			await tool.execute("call-config-error", { task: "x" }, undefined, undefined, ctx);
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown).toBeInstanceOf(Error);
+		const errorText = thrown instanceof Error ? thrown.message : String(thrown);
+		expect(errorText).toContain('unknown root key "bogus"');
+
+		const lines = renderPiResult(tool, { content: [{ type: "text", text: errorText }], details: {} }, { isError: true });
+		expect(lines.length).toBeGreaterThan(0);
+		const text = lines.join("\n");
+		expect(text).toContain("✗ chain error");
+		expect(text).toContain('unknown root key "bogus"');
 	});
 });
 
@@ -946,14 +1149,23 @@ describe("run_chain tool.execute with mocked spawn", () => {
 		const details = result.details as {
 			status: string;
 			fullOutput: string;
-			steps: Array<{ status: string; output?: string; model?: string }>;
+			steps: Array<{ status: string; output?: string; model?: string; contextTokens?: number }>;
 		};
 		expect(details.status).toBe("done");
 		expect(details.fullOutput).toBe("FINAL_OUTPUT");
 		expect(details.steps.map((step) => step.status)).toEqual(["done", "done"]);
 		expect(details.steps.map((step) => step.output)).toEqual(["PLAN_OUTPUT", "FINAL_OUTPUT"]);
+		expect(details.steps.map((step) => step.contextTokens)).toEqual([0, 0]);
 		expect(result.content[0].text).toContain("FINAL_OUTPUT");
 		expect(updates.length).toBeGreaterThan(0);
+		const partialUpdates = updates as Array<{
+			details?: { steps?: Array<{ status?: string; contextTokens?: number }> };
+		}>;
+		const pendingSnapshots = partialUpdates.flatMap((update) =>
+			(update.details?.steps ?? []).filter((step) => step.status === "pending"),
+		);
+		expect(pendingSnapshots.length).toBeGreaterThan(0);
+		for (const step of pendingSnapshots) expect(step.contextTokens).toBe(0);
 	});
 
 	it("parses split JSONL chunks with CRLF, malformed lines, UTF-8, and live updates", async () => {
@@ -1126,10 +1338,12 @@ describe("run_chain tool.execute with mocked spawn", () => {
 			},
 		});
 		const details = result.details as {
-			steps: Array<{ model?: string; usage?: Record<string, unknown> }>;
+			steps: Array<{ model?: string; usage?: Record<string, unknown>; contextTokens?: number }>;
 		};
 		expect(details.steps[0].model).toBe("anthropic/claude-test");
 		expect(details.steps[0].usage).toEqual(record.usage);
+		// Latest assistant message usage: input 7 + cacheRead 1 + cacheWrite 4 = 12 (not 18 + 12).
+		expect(details.steps[0].contextTokens).toBe(12);
 		expect(result.content[0].text).toContain("second");
 	});
 
@@ -1178,7 +1392,7 @@ describe("run_chain tool.execute with mocked spawn", () => {
 			status: string;
 			fullOutput?: string;
 			error?: string;
-			steps: Array<{ status: string; output?: string; error?: string }>;
+			steps: Array<{ status: string; output?: string; error?: string; contextTokens?: number }>;
 		};
 		expect(details.status).toBe("error");
 		expect(details.error?.length ?? 0).toBeLessThanOrEqual(8000);
@@ -1187,6 +1401,7 @@ describe("run_chain tool.execute with mocked spawn", () => {
 		expect(details.steps[0].status).toBe("error");
 		expect(details.steps[0].output).toBe(hugeOutput);
 		expect(details.steps[1].status).toBe("pending");
+		expect(details.steps[1].contextTokens).toBe(0);
 		expect(details.fullOutput).toBe(hugeOutput);
 		expect(promptPaths).toHaveLength(1);
 		expect(existsSync(promptPaths[0])).toBe(false);
@@ -1288,72 +1503,301 @@ describe("run_chain tool.execute with mocked spawn", () => {
 		expect(result.content[0].text).toContain("Aborted due to session shutdown");
 	});
 
-	it("updates live widget and status with throttled repaints, then stops timers and freezes elapsed", async () => {
+	it("renders a two-line widget with latest context pairs, no work snippets, and a static footer", async () => {
 		const projectDir = join(root, "widget-project");
 		writeCustomProject(
 			projectDir,
 			["name: widget-chain", "steps:", "  - agent: ./planner.md", '    prompt: "Do $INPUT"'],
 			[{ name: "planner", description: "Plans", body: "Planner body" }],
 		);
-		const { tool, ctx, setWidget, setStatus } = await setupLoadedProject(projectDir);
+		const { tool, ctx, setWidget, setStatus } = await setupLoadedProject(projectDir, {
+			model: { provider: "anthropic", id: "claude-test", contextWindow: 1_000_000 },
+		});
+		const statusCallsAfterStart = setStatus.mock.calls.length;
+		expect(setStatus).toHaveBeenLastCalledWith("agent-chain", "Chain(project): widget-chain (1)");
 		const factory = widgetFactoryFrom(setWidget);
 		const { tui, requestRender } = makeFakeTui();
 		const component = factory(tui, FAKE_THEME);
-		expect(component.render(80).join("\n")).toContain("widget-chain");
+		const initialLines = component.render(80);
+		expect(initialLines).toHaveLength(2);
+		expect(initialLines[0]).toContain("widget-chain (project)");
+		expect(initialLines[1]).toBe("◇ Planner");
+		expect(initialLines[1]).not.toContain("/");
+		expect(initialLines[1]).not.toMatch(/\d+s/);
+		component.invalidate();
+		expect(component.render(80)[0]).toContain("widget-chain (project)");
 
 		vi.useFakeTimers();
 		const children = mockSpawnManual();
-		const updates: unknown[] = [];
-		const executePromise = tool.execute("call-widget", { task: "IN" }, undefined, (update) => updates.push(update), ctx);
+		const executePromise = tool.execute("call-widget", { task: "IN" }, undefined, undefined, ctx);
 		expect(children).toHaveLength(1);
-		expect(setStatus).toHaveBeenCalledWith("agent-chain", expect.stringContaining("step 1/1: Planner"));
+		const runningLines = component.render(80);
+		expect(runningLines).toHaveLength(2);
+		expect(runningLines[0]).toContain("widget-chain (project)");
+		expect(runningLines[0]).toMatch(/0s$/);
+		expect(runningLines[1]).toContain("◆ Planner");
+		expect(runningLines[1]).toContain("0/1.0M");
+		expect(runningLines[1]).toContain("0s");
+		expect(runningLines[1]).not.toContain(" │ ");
+
 		const child = children[0];
-
+		const rendersBeforeStream = requestRender.mock.calls.length;
 		child.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
-		const rendersAfterStart = requestRender.mock.calls.length;
-		for (let i = 0; i < 10; i++) {
-			child.stdout.write(
-				`${JSON.stringify({
-					type: "message_update",
-					message: { role: "assistant" },
-					assistantMessageEvent: { type: "text_delta", delta: i === 0 ? "Working" : " x" },
-				})}\n`,
-			);
-		}
-		expect(requestRender.mock.calls.length).toBeLessThanOrEqual(rendersAfterStart + 1);
-		vi.advanceTimersByTime(74);
-		expect(requestRender.mock.calls.length).toBe(rendersAfterStart);
-		vi.advanceTimersByTime(1);
-		expect(requestRender.mock.calls.length).toBeGreaterThan(rendersAfterStart);
-		const deltaLines = component.render(80).join("\n");
-		expect(deltaLines).toContain("Planner");
-		expect(deltaLines).toContain("Working");
-
-		const rendersBeforeTool = requestRender.mock.calls.length;
+		child.stdout.write(
+			`${JSON.stringify({
+				type: "message_update",
+				message: { role: "assistant" },
+				assistantMessageEvent: { type: "text_delta", delta: "STREAM_SNIPPET working" },
+			})}\n`,
+		);
 		child.stdout.write(`${JSON.stringify({ type: "tool_execution_start", toolCallId: "t1", toolName: "grep", args: {} })}\n`);
-		expect(requestRender.mock.calls.length).toBe(rendersBeforeTool);
-		vi.advanceTimersByTime(75);
-		expect(requestRender.mock.calls.length).toBeGreaterThan(rendersBeforeTool);
-		expect(component.render(80).join("\n")).toContain("grep");
+		expect(requestRender.mock.calls.length).toBe(rendersBeforeStream);
+		const streamedWidget = component.render(80).join("\n");
+		expect(streamedWidget).not.toContain("STREAM_SNIPPET");
+		expect(streamedWidget).not.toContain("grep");
+		expect(streamedWidget).not.toContain("lastWork");
 
-		vi.advanceTimersByTime(1000);
-		child.stdout.write(messageEndLine(makeAssistantMessage("DONE")));
+		child.stdout.write(
+			messageEndLine(
+				makeAssistantMessage("FINAL_RESPONSE_TEXT", {
+					usage: {
+						input: 12_000,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 12_000,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+				}),
+			),
+		);
 		await Promise.resolve();
+		const updatedLines = component.render(80);
+		expect(updatedLines).toHaveLength(2);
+		expect(updatedLines[1]).toContain("12k/1.0M");
+		expect(updatedLines.join("\n")).not.toContain("STREAM_SNIPPET");
+		expect(updatedLines.join("\n")).not.toContain("FINAL_RESPONSE_TEXT");
+
 		child.stdout.end();
 		child.stderr.end();
 		child.emit("close", 0);
 		const result = await executePromise;
 		expect(result.isError).toBeUndefined();
-		expect(updates.length).toBeGreaterThan(0);
 		expect(vi.getTimerCount()).toBe(0);
-		const finalLinesBefore = component.render(80);
+		const finalLines = component.render(80);
+		expect(finalLines).toHaveLength(2);
+		expect(finalLines[0]).toContain("widget-chain (project)");
+		expect(finalLines[1]).toContain("◆ Planner");
+		expect(finalLines[1]).toContain("12k/1.0M");
+		expect(finalLines.join("\n")).not.toContain("FINAL_RESPONSE_TEXT");
+		expect(finalLines.join("\n")).not.toContain("STREAM_SNIPPET");
+
+		expect(setStatus.mock.calls.length).toBe(statusCallsAfterStart);
+		expect(setStatus).toHaveBeenLastCalledWith("agent-chain", "Chain(project): widget-chain (1)");
+		for (const call of setStatus.mock.calls) {
+			const text = call[1];
+			if (typeof text === "string") {
+				expect(text).not.toMatch(/ — (?:0\/\d+|step|done|error)/);
+			}
+		}
 		const rendersAtCompletion = requestRender.mock.calls.length;
 		vi.advanceTimersByTime(5000);
 		expect(requestRender.mock.calls.length).toBe(rendersAtCompletion);
-		expect(component.render(80)).toEqual(finalLinesBefore);
-		const headerBefore = finalLinesBefore[0];
-		vi.advanceTimersByTime(5000);
-		expect(component.render(80)[0]).toBe(headerBefore);
+		expect(component.render(80)).toEqual(finalLines);
+	});
+
+	it("renders ordered horizontal step cells with elapsed and tokens and remains width-safe when narrow", async () => {
+		const projectDir = join(root, "ordered-widget-project");
+		writeCustomProject(
+			projectDir,
+			[
+				"name: ordered-chain",
+				"steps:",
+				"  - agent: ./planner.md",
+				'    prompt: "Plan $INPUT"',
+				"  - agent: ./builder.md",
+				'    prompt: "Build $INPUT"',
+			],
+			[
+				{ name: "planner", description: "Plans", body: "Planner body" },
+				{ name: "builder", description: "Builds", body: "Builder body" },
+			],
+		);
+		const { tool, ctx, setWidget } = await setupLoadedProject(projectDir, {
+			model: { provider: "anthropic", id: "claude-test", contextWindow: 1_000_000 },
+		});
+		const factory = widgetFactoryFrom(setWidget);
+		const { tui } = makeFakeTui();
+		const component = factory(tui, FAKE_THEME);
+		const initialLines = component.render(80);
+		expect(initialLines).toHaveLength(2);
+		expect(initialLines[1]).toBe("◇ Planner │ ◇ Builder");
+
+		vi.useFakeTimers();
+		const children = mockSpawnManual();
+		const executePromise = tool.execute("call-ordered", { task: "IN" }, undefined, undefined, ctx);
+		expect(children).toHaveLength(1);
+		let lines = component.render(80);
+		expect(lines).toHaveLength(2);
+		let cells = lines[1].split(" │ ");
+		expect(cells).toHaveLength(2);
+		expect(cells[0]).toContain("◆ Planner");
+		expect(cells[0]).toContain("0/1.0M");
+		expect(cells[0]).toContain("0s");
+		expect(cells[1]).toBe("◇ Builder");
+
+		vi.advanceTimersByTime(1000);
+		const childA = children[0];
+		childA.stdout.write(
+			messageEndLine(
+				makeAssistantMessage("PLAN_OUTPUT", {
+					usage: {
+						input: 1000,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 1000,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+				}),
+			),
+		);
+		await Promise.resolve();
+		childA.stdout.end();
+		childA.stderr.end();
+		childA.emit("close", 0);
+		for (let i = 0; i < 5 && children.length < 2; i++) await Promise.resolve();
+		expect(children).toHaveLength(2);
+		lines = component.render(80);
+		cells = lines[1].split(" │ ");
+		expect(cells).toHaveLength(2);
+		expect(cells[0]).toContain("◆ Planner");
+		expect(cells[0]).toContain("1k/1.0M");
+		expect(cells[0]).toContain("1s");
+		expect(cells[1]).toContain("◆ Builder");
+		expect(cells[1]).toContain("0/1.0M");
+		expect(cells[1]).toContain("0s");
+
+		vi.advanceTimersByTime(2000);
+		const childB = children[1];
+		childB.stdout.write(
+			messageEndLine(
+				makeAssistantMessage("BUILD_OUTPUT", {
+					usage: {
+						input: 500,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 500,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+				}),
+			),
+		);
+		await Promise.resolve();
+		childB.stdout.end();
+		childB.stderr.end();
+		childB.emit("close", 0);
+		const result = await executePromise;
+		expect(result.isError).toBeUndefined();
+		expect(vi.getTimerCount()).toBe(0);
+		const finalLines = component.render(80);
+		expect(finalLines).toHaveLength(2);
+		cells = finalLines[1].split(" │ ");
+		expect(cells).toHaveLength(2);
+		expect(cells[0]).toContain("◆ Planner");
+		expect(cells[0]).toContain("1k/1.0M");
+		expect(cells[0]).toContain("1s");
+		expect(cells[1]).toContain("◆ Builder");
+		expect(cells[1]).toContain("500/1.0M");
+		expect(cells[1]).toContain("2s");
+		expect(cells[0].indexOf("Planner")).toBeLessThan(finalLines[1].indexOf("Builder"));
+
+		for (const width of [40, 30, 20, 12]) {
+			const narrow = component.render(width);
+			expect(narrow).toHaveLength(2);
+			for (const line of narrow) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+		}
+	});
+
+	it("renders 0/? for unknown context windows and resets the window across sessions", async () => {
+		const projectA = join(root, "window-project-a");
+		writeCustomProject(
+			projectA,
+			["name: window-chain", "steps:", "  - agent: ./planner.md", '    prompt: "Do $INPUT"'],
+			[{ name: "planner", description: "Plans", body: "Planner body" }],
+		);
+		const kitA = await setupLoadedProject(projectA, {
+			model: { provider: "anthropic", id: "claude-test", contextWindow: 1_000_000 },
+		});
+		const factoryA = widgetFactoryFrom(kitA.setWidget);
+		const { tui } = makeFakeTui();
+		const componentA = factoryA(tui, FAKE_THEME);
+		vi.useFakeTimers();
+		const childrenA = mockSpawnManual();
+		const executeA = kitA.tool.execute("call-window-a", { task: "A" }, undefined, undefined, kitA.ctx);
+		expect(childrenA).toHaveLength(1);
+		childrenA[0].stdout.write(
+			messageEndLine(
+				makeAssistantMessage("A_OUT", {
+					usage: {
+						input: 5000,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 5000,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+				}),
+			),
+		);
+		await Promise.resolve();
+		childrenA[0].stdout.end();
+		childrenA[0].stderr.end();
+		childrenA[0].emit("close", 0);
+		await executeA;
+		expect(componentA.render(80)[1]).toContain("5k/1.0M");
+
+		const projectB = join(root, "window-project-b");
+		writeCustomProject(
+			projectB,
+			["name: window-chain-b", "steps:", "  - agent: ./planner.md", '    prompt: "Do $INPUT"'],
+			[{ name: "planner", description: "Plans", body: "Planner body" }],
+		);
+		const kitB = makeFakeCtx({
+			cwd: projectB,
+			mode: "tui",
+			trusted: true,
+			model: { provider: "anthropic", id: "claude-test" },
+			sessionId: "sess-b",
+		});
+		await kitA.fake.handlers.session_start?.[0]?.({ type: "session_start", reason: "new" }, kitB.ctx);
+		const factoryB = widgetFactoryFrom(kitB.setWidget);
+		const componentB = factoryB(tui, FAKE_THEME);
+		const childrenB = mockSpawnManual();
+		const executeB = kitA.tool.execute("call-window-b", { task: "B" }, undefined, undefined, kitB.ctx);
+		expect(childrenB).toHaveLength(1);
+		const runningB = componentB.render(80);
+		expect(runningB).toHaveLength(2);
+		expect(runningB[1]).toContain("0/?");
+		childrenB[0].stdout.write(
+			messageEndLine(
+				makeAssistantMessage("B_OUT", {
+					usage: {
+						input: 7000,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 7000,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+				}),
+			),
+		);
+		await Promise.resolve();
+		const updatedB = componentB.render(80);
+		expect(updatedB[1]).toContain("7k/?");
+		expect(updatedB[1]).not.toContain("1M");
+		childrenB[0].stdout.end();
+		childrenB[0].stderr.end();
+		childrenB[0].emit("close", 0);
+		await executeB;
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
 	it("fails on assistant stopReason error with exit code 0 and stops later steps", async () => {
@@ -1487,7 +1931,11 @@ describe("run_chain tool.execute with mocked spawn", () => {
 		expect(details.steps[0].status).toBe("error");
 		expect(details.steps[0].error).toContain("update boom");
 		expect(vi.getTimerCount()).toBe(0);
-		expect(setStatus).toHaveBeenLastCalledWith("agent-chain", expect.stringContaining("Chain: catch-chain — error"));
+		expect(setStatus).toHaveBeenLastCalledWith("agent-chain", "Chain(project): catch-chain (1)");
+		for (const call of setStatus.mock.calls) {
+			const text = call[1];
+			if (typeof text === "string") expect(text).not.toMatch(/ — (?:0\/\d+|step|done|error)/);
+		}
 		const finalLines = component.render(80);
 		expect(finalLines.join("\n")).toContain("Planner");
 		const rendersAtCompletion = requestRender.mock.calls.length;
@@ -1498,37 +1946,14 @@ describe("run_chain tool.execute with mocked spawn", () => {
 		expect(setWidget).toHaveBeenLastCalledWith("agent-chain", undefined);
 	});
 
-	it("handles setStatus exceptions during step progress with cleanup", async () => {
-		const projectDir = join(root, "catch-status-project");
-		writeCustomProject(
-			projectDir,
-			["name: status-chain", "steps:", "  - agent: ./planner.md", '    prompt: "Do $INPUT"'],
-			[{ name: "planner", description: "Plans", body: "Planner body" }],
-		);
-		const { tool, ctx, setStatus } = await setupLoadedProject(projectDir);
-		setStatus.mockImplementation((_key: string, text?: string) => {
-			if (typeof text === "string" && text.includes("step 1/")) throw new Error("status boom");
-		});
-		vi.useFakeTimers();
-		const result = await tool.execute("call-status-catch", { task: "IN" }, undefined, undefined, ctx);
-		expect(spawnMock).not.toHaveBeenCalled();
-		expect(result.isError).toBe(true);
-		expect(result.content[0].text).toContain("status boom");
-		const details = result.details as { status: string; steps: Array<{ status: string; error?: string }> };
-		expect(details.status).toBe("error");
-		expect(details.steps[0].status).toBe("error");
-		expect(details.steps[0].error).toContain("status boom");
-		expect(vi.getTimerCount()).toBe(0);
-	});
-
-	it("clears pending widget throttle timers when a late onUpdate throws after streaming", async () => {
+	it("keeps streamed output as fallback and cleans up tick timers when a late onUpdate throws", async () => {
 		const projectDir = join(root, "late-update-project");
 		writeCustomProject(
 			projectDir,
 			["name: late-chain", "steps:", "  - agent: ./planner.md", '    prompt: "Do $INPUT"'],
 			[{ name: "planner", description: "Plans", body: "Planner body" }],
 		);
-		const { tool, ctx, setWidget } = await setupLoadedProject(projectDir);
+		const { tool, ctx, setWidget, setStatus } = await setupLoadedProject(projectDir);
 		const factory = widgetFactoryFrom(setWidget);
 		const { tui, requestRender } = makeFakeTui();
 		const component = factory(tui, FAKE_THEME);
@@ -1541,17 +1966,20 @@ describe("run_chain tool.execute with mocked spawn", () => {
 		});
 		const executePromise = tool.execute("call-late", { task: "IN" }, undefined, onUpdate, ctx);
 		expect(children).toHaveLength(1);
-		const baseTimers = vi.getTimerCount();
-		expect(baseTimers).toBe(1);
+		const tickTimers = vi.getTimerCount();
+		expect(tickTimers).toBe(1);
+		const rendersBeforeStream = requestRender.mock.calls.length;
+		children[0].stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
 		children[0].stdout.write(
 			`${JSON.stringify({
 				type: "message_update",
 				message: { role: "assistant" },
-				assistantMessageEvent: { type: "text_delta", delta: "streaming" },
+				assistantMessageEvent: { type: "text_delta", delta: "streamed fallback" },
 			})}\n`,
 		);
-		expect(vi.getTimerCount()).toBe(baseTimers + 1);
-		children[0].stdout.write(messageEndLine(makeAssistantMessage("DONE")));
+		expect(vi.getTimerCount()).toBe(tickTimers);
+		expect(requestRender.mock.calls.length).toBe(rendersBeforeStream);
+		children[0].stdout.write(messageEndLine(makeAssistantMessage("")));
 		await Promise.resolve();
 		children[0].stdout.end();
 		children[0].stderr.end();
@@ -1559,10 +1987,17 @@ describe("run_chain tool.execute with mocked spawn", () => {
 		const result = await executePromise;
 		expect(result.isError).toBe(true);
 		expect(result.content[0].text).toContain("late update boom");
-		const details = result.details as { status: string };
+		const details = result.details as {
+			status: string;
+			steps: Array<{ output?: string; contextTokens?: number }>;
+		};
 		expect(details.status).toBe("error");
+		expect(details.steps[0].output).toBe("streamed fallback");
+		expect(details.steps[0].contextTokens).toBe(0);
+		expect(setStatus).toHaveBeenLastCalledWith("agent-chain", "Chain(project): late-chain (1)");
 		expect(vi.getTimerCount()).toBe(0);
 		const finalLines = component.render(80);
+		expect(finalLines.join("\n")).not.toContain("streamed fallback");
 		const renders = requestRender.mock.calls.length;
 		vi.advanceTimersByTime(5000);
 		expect(requestRender.mock.calls.length).toBe(renders);

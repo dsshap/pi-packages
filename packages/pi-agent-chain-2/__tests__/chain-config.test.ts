@@ -6,6 +6,7 @@ import { ChainConfigError, loadChainConfig, parseAgentFile, parseChainYaml } fro
 
 let root: string;
 let bundledDir: string;
+let agentDir: string;
 
 function agentMarkdown(name: string, body: string, description = ""): string {
 	return `---\nname: ${name}\ndescription: ${JSON.stringify(description)}\n---\n\n${body}\n`;
@@ -16,6 +17,13 @@ function writeFixture(relativePath: string, content: string): string {
 	mkdirSync(dirname(fullPath), { recursive: true });
 	writeFileSync(fullPath, content, "utf8");
 	return fullPath;
+}
+
+function writeGlobalConfig(yamlBody: string): string {
+	const yamlPath = join(agentDir, "extensions", "agent-chain.yaml");
+	mkdirSync(dirname(yamlPath), { recursive: true });
+	writeFileSync(yamlPath, yamlBody, "utf8");
+	return yamlPath;
 }
 
 function writeBundledAgent(name: string, body: string, description = `${name} description`): string {
@@ -44,6 +52,7 @@ function captureError(fn: () => unknown): ChainConfigError {
 beforeEach(() => {
 	root = mkdtempSync(join(tmpdir(), "pi-chain-config-"));
 	bundledDir = join(root, "bundled");
+	agentDir = join(root, "agent");
 	writeBundledAgent("planner", "Planner body.", "Plans the work");
 	writeBundledAgent("builder", "Builder body.", "Builds the work");
 	writeBundledAgent("reviewer", "Reviewer body.", "Reviews the work");
@@ -803,10 +812,12 @@ describe("loadChainConfig discovery", () => {
 			flagValue: "flag-chain.yaml",
 			bundledDir,
 			configDirName: ".pi",
+			agentDir,
 			isProjectTrusted: true,
 		});
 		expect(result.chain.name).toBe("flagged");
 		expect(result.sourcePath).toBe(flagPath);
+		expect(result.source).toBe("flag");
 		expect(result.chain.sourcePath).toBe(flagPath);
 		expect(result.warnings).toEqual([]);
 	});
@@ -819,10 +830,12 @@ describe("loadChainConfig discovery", () => {
 			flagValue: flagPath,
 			bundledDir,
 			configDirName: ".pi",
+			agentDir,
 			isProjectTrusted: false,
 		});
 		expect(result.chain.name).toBe("abs-flagged");
 		expect(result.sourcePath).toBe(flagPath);
+		expect(result.source).toBe("flag");
 		expect(result.warnings).toEqual([]);
 	});
 
@@ -836,6 +849,7 @@ describe("loadChainConfig discovery", () => {
 				flagValue: "missing-chain.yaml",
 				bundledDir,
 				configDirName: ".pi",
+				agentDir,
 				isProjectTrusted: true,
 			}),
 		);
@@ -853,6 +867,7 @@ describe("loadChainConfig discovery", () => {
 				flagValue: "bad-flag.yaml",
 				bundledDir,
 				configDirName: ".pi",
+				agentDir,
 				isProjectTrusted: true,
 			}),
 		);
@@ -867,10 +882,12 @@ describe("loadChainConfig discovery", () => {
 			cwd: project,
 			bundledDir,
 			configDirName: ".pi",
+			agentDir,
 			isProjectTrusted: true,
 		});
 		expect(result.chain.name).toBe("project");
 		expect(result.sourcePath).toBe(projectPath);
+		expect(result.source).toBe("project");
 		expect(result.chain.sourcePath).toBe(projectPath);
 		expect(result.warnings).toEqual([]);
 	});
@@ -881,10 +898,12 @@ describe("loadChainConfig discovery", () => {
 			cwd: project,
 			bundledDir,
 			configDirName: ".pi",
+			agentDir,
 			isProjectTrusted: true,
 		});
 		expect(result.chain.name).toBe("bundled");
 		expect(result.sourcePath).toBe(bundledYaml);
+		expect(result.source).toBe("bundled");
 		expect(result.warnings).toEqual([]);
 	});
 
@@ -895,11 +914,13 @@ describe("loadChainConfig discovery", () => {
 			cwd: project,
 			bundledDir,
 			configDirName: ".pi",
+			agentDir,
 			isProjectTrusted: false,
 		});
 		expect(result.chain.name).toBe("bundled");
 		expect(result.chain.steps[0].prompt).toBe("bundled");
 		expect(result.sourcePath).toBe(bundledYaml);
+		expect(result.source).toBe("bundled");
 		expect(result.warnings).toHaveLength(1);
 		expect(result.warnings[0]).toContain(projectPath);
 		expect(result.warnings[0]).toContain("not trusted");
@@ -911,6 +932,7 @@ describe("loadChainConfig discovery", () => {
 			cwd: project,
 			bundledDir,
 			configDirName: ".pi",
+			agentDir,
 			isProjectTrusted: false,
 		});
 		expect(result.chain.name).toBe("bundled");
@@ -927,6 +949,7 @@ describe("loadChainConfig discovery", () => {
 				cwd: project,
 				bundledDir,
 				configDirName: ".pi",
+				agentDir,
 				isProjectTrusted: true,
 			}),
 		);
@@ -942,10 +965,12 @@ describe("loadChainConfig discovery", () => {
 			cwd: project,
 			bundledDir,
 			configDirName: "custom-config",
+			agentDir,
 			isProjectTrusted: true,
 		});
 		expect(result.chain.name).toBe("custom-dir");
 		expect(result.sourcePath).toBe(customPath);
+		expect(result.source).toBe("project");
 		expect(result.warnings).toEqual([]);
 	});
 
@@ -960,6 +985,7 @@ describe("loadChainConfig discovery", () => {
 				cwd: project,
 				bundledDir,
 				configDirName: ".pi",
+				agentDir,
 				isProjectTrusted: true,
 			}),
 		);
@@ -976,10 +1002,12 @@ describe("loadChainConfig discovery", () => {
 			flagValue: "flag-chain.yaml",
 			bundledDir,
 			configDirName: ".pi",
+			agentDir,
 			isProjectTrusted: false,
 		});
 		expect(result.chain.name).toBe("flag-wins");
 		expect(result.sourcePath).toBe(flagPath);
+		expect(result.source).toBe("flag");
 		expect(result.warnings).toEqual([]);
 	});
 
@@ -992,10 +1020,190 @@ describe("loadChainConfig discovery", () => {
 			cwd: project,
 			bundledDir,
 			configDirName: ".pi",
+			agentDir,
 			isProjectTrusted: false,
 		});
 		expect(result.warnings).toHaveLength(2);
 		expect(result.warnings[0]).toContain("not trusted");
 		expect(result.warnings[1]).toContain("warn-agent.md");
+	});
+
+	it("uses global config when no flag and no trusted project config exist", () => {
+		const { project } = setupDiscovery();
+		const globalPath = writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: global\n");
+		const result = loadChainConfig({
+			cwd: project,
+			bundledDir,
+			configDirName: ".pi",
+			agentDir,
+			isProjectTrusted: true,
+		});
+		expect(result.chain.name).toBe("global");
+		expect(result.sourcePath).toBe(globalPath);
+		expect(result.source).toBe("global");
+		expect(result.chain.sourcePath).toBe(globalPath);
+		expect(result.warnings).toEqual([]);
+	});
+
+	it("prefers trusted project config over global config", () => {
+		const { project } = setupDiscovery();
+		const projectPath = writeProjectConfig(project, ".pi", "project");
+		writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: global\n");
+		const result = loadChainConfig({
+			cwd: project,
+			bundledDir,
+			configDirName: ".pi",
+			agentDir,
+			isProjectTrusted: true,
+		});
+		expect(result.chain.name).toBe("project");
+		expect(result.sourcePath).toBe(projectPath);
+		expect(result.warnings).toEqual([]);
+	});
+
+	it("prefers flag config over global config", () => {
+		const { project } = setupDiscovery();
+		writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: global\n");
+		const flagPath = writeFixture("project/flag-chain.yaml", "name: flagged\nsteps:\n  - agent: planner\n    prompt: flag\n");
+		const result = loadChainConfig({
+			cwd: project,
+			flagValue: "flag-chain.yaml",
+			bundledDir,
+			configDirName: ".pi",
+			agentDir,
+			isProjectTrusted: true,
+		});
+		expect(result.chain.name).toBe("flagged");
+		expect(result.sourcePath).toBe(flagPath);
+		expect(result.warnings).toEqual([]);
+	});
+
+	it("prefers global config over bundled when cwd has no project config", () => {
+		const { project } = setupDiscovery();
+		const globalPath = writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: global\n");
+		const result = loadChainConfig({
+			cwd: project,
+			bundledDir,
+			configDirName: ".pi",
+			agentDir,
+			isProjectTrusted: false,
+		});
+		expect(result.chain.name).toBe("global");
+		expect(result.sourcePath).toBe(globalPath);
+		expect(result.warnings).toEqual([]);
+	});
+
+	it("warns for an untrusted project file and falls back to global config", () => {
+		const { project } = setupDiscovery();
+		const projectPath = writeProjectConfig(project, ".pi", "project");
+		const globalPath = writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: global\n");
+		const result = loadChainConfig({
+			cwd: project,
+			bundledDir,
+			configDirName: ".pi",
+			agentDir,
+			isProjectTrusted: false,
+		});
+		expect(result.chain.name).toBe("global");
+		expect(result.sourcePath).toBe(globalPath);
+		expect(result.source).toBe("global");
+		expect(result.chain.sourcePath).toBe(globalPath);
+		expect(result.warnings).toHaveLength(1);
+		expect(result.warnings[0]).toContain(projectPath);
+		expect(result.warnings[0]).toContain("not trusted");
+		expect(result.warnings[0]).toContain("global");
+		expect(result.warnings[0]).toContain(globalPath);
+	});
+
+	it("warns for an untrusted project file and falls back to bundled when no global config exists", () => {
+		const { project, bundledYaml } = setupDiscovery();
+		const projectPath = writeProjectConfig(project, ".pi", "project");
+		const result = loadChainConfig({
+			cwd: project,
+			bundledDir,
+			configDirName: ".pi",
+			agentDir,
+			isProjectTrusted: false,
+		});
+		expect(result.chain.name).toBe("bundled");
+		expect(result.sourcePath).toBe(bundledYaml);
+		expect(result.source).toBe("bundled");
+		expect(result.warnings).toHaveLength(1);
+		expect(result.warnings[0]).toContain(projectPath);
+		expect(result.warnings[0]).toContain("not trusted");
+		expect(result.warnings[0]).toContain("bundled");
+	});
+
+	it("throws on parse errors in the selected global file rather than falling back", () => {
+		const { project } = setupDiscovery();
+		const globalPath = writeGlobalConfig("name: global\nbogus: true\nsteps:\n  - agent: planner\n    prompt: global\n");
+		const error = captureError(() =>
+			loadChainConfig({
+				cwd: project,
+				bundledDir,
+				configDirName: ".pi",
+				agentDir,
+				isProjectTrusted: true,
+			}),
+		);
+		expect(error.message).toContain(globalPath);
+		expect(error.message).toContain('unknown root key "bogus"');
+		expect(error.yamlPath).toBe(globalPath);
+	});
+
+	it("resolves global relative agent paths against the global YAML directory", () => {
+		const { project } = setupDiscovery();
+		const agentPath = join(agentDir, "extensions", "agents", "custom.md");
+		mkdirSync(dirname(agentPath), { recursive: true });
+		writeFileSync(agentPath, "---\nname: custom-agent\n---\nCustom global body.\n", "utf8");
+		const globalPath = writeGlobalConfig("name: global\nsteps:\n  - agent: ./agents/custom.md\n    prompt: hi\n");
+		const result = loadChainConfig({
+			cwd: project,
+			bundledDir,
+			configDirName: ".pi",
+			agentDir,
+			isProjectTrusted: true,
+		});
+		const agentDef = result.chain.steps[0].agentDef;
+		expect(agentDef.name).toBe("custom-agent");
+		expect(agentDef.body).toBe("Custom global body.");
+		expect(agentDef.sourcePath).toBe(agentPath);
+		expect(result.chain.sourcePath).toBe(globalPath);
+	});
+
+	it("keeps bare agent names resolving to bundled agents from global config", () => {
+		const { project } = setupDiscovery();
+		writeGlobalConfig("name: global\nsteps:\n  - agent: planner\n    prompt: hi\n");
+		const result = loadChainConfig({
+			cwd: project,
+			bundledDir,
+			configDirName: ".pi",
+			agentDir,
+			isProjectTrusted: true,
+		});
+		expect(result.chain.steps[0].agentDef.sourcePath).toBe(join(bundledDir, "planner.md"));
+	});
+
+	it("resolves global relative extensions and prompt-templates against the global YAML directory", () => {
+		const { project } = setupDiscovery();
+		const globalDir = join(agentDir, "extensions");
+		const extDir = join(globalDir, "exts");
+		mkdirSync(extDir, { recursive: true });
+		writeFileSync(join(extDir, "ext.ts"), "// ext\n", "utf8");
+		const promptDir = join(globalDir, "prompts");
+		mkdirSync(promptDir, { recursive: true });
+		writeFileSync(join(promptDir, "a.md"), "a\n", "utf8");
+		writeGlobalConfig(
+			"name: global\nextensions: [./exts/ext.ts]\nsteps:\n  - agent: planner\n    prompt: hi\n    prompt-templates: [./prompts/a.md]\n",
+		);
+		const result = loadChainConfig({
+			cwd: project,
+			bundledDir,
+			configDirName: ".pi",
+			agentDir,
+			isProjectTrusted: true,
+		});
+		expect(result.chain.extensions).toEqual([join(extDir, "ext.ts")]);
+		expect(result.chain.steps[0].promptTemplates).toEqual([join(promptDir, "a.md")]);
 	});
 });

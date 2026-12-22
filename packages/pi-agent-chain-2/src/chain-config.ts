@@ -69,6 +69,13 @@ export interface ParseChainOptions {
 	bundledDir: string;
 }
 
+export type ChainConfigSource = "flag" | "project" | "global" | "bundled";
+
+export type LoadedChainConfig = ParsedChain & {
+	sourcePath: string;
+	source: ChainConfigSource;
+};
+
 export interface LoadChainConfigOptions {
 	cwd: string;
 	flagValue?: string;
@@ -76,6 +83,8 @@ export interface LoadChainConfigOptions {
 	bundledDir: string;
 	/** Config directory name (e.g. Pi's CONFIG_DIR_NAME), passed in by the caller. */
 	configDirName: string;
+	/** Pi agent config directory (e.g. from getAgentDir()); global config lives at <agentDir>/extensions/agent-chain.yaml. */
+	agentDir: string;
 	isProjectTrusted: boolean;
 }
 
@@ -614,31 +623,44 @@ function readChainConfigFile(sourcePath: string): string {
 	}
 }
 
-export function loadChainConfig(opts: LoadChainConfigOptions): ParsedChain & { sourcePath: string } {
-	const { cwd, flagValue, bundledDir, configDirName, isProjectTrusted } = opts;
+export function loadChainConfig(opts: LoadChainConfigOptions): LoadedChainConfig {
+	const { cwd, flagValue, bundledDir, configDirName, agentDir, isProjectTrusted } = opts;
 
 	const discoveryWarnings: string[] = [];
+	const bundledPath = join(bundledDir, "agent-chain.yaml");
+	const globalPath = join(agentDir, "extensions", "agent-chain.yaml");
 	let sourcePath: string;
+	let source: ChainConfigSource;
 	const trimmedFlag = flagValue?.trim();
 	if (trimmedFlag) {
 		sourcePath = isAbsolute(trimmedFlag) ? trimmedFlag : resolve(cwd, trimmedFlag);
+		source = "flag";
 	} else {
 		const projectPath = join(cwd, configDirName, "agents", "agent-chain.yaml");
-		if (existsSync(projectPath)) {
-			if (isProjectTrusted) {
-				sourcePath = projectPath;
-			} else {
+		if (existsSync(projectPath) && isProjectTrusted) {
+			sourcePath = projectPath;
+			source = "project";
+		} else if (existsSync(globalPath)) {
+			if (existsSync(projectPath)) {
 				discoveryWarnings.push(
-					`Ignoring project chain config "${projectPath}" because the project is not trusted; using bundled config instead.`,
+					`Ignoring project chain config "${projectPath}" because the project is not trusted; using global config "${globalPath}" instead.`,
 				);
-				sourcePath = join(bundledDir, "agent-chain.yaml");
 			}
+			sourcePath = globalPath;
+			source = "global";
+		} else if (existsSync(projectPath)) {
+			discoveryWarnings.push(
+				`Ignoring project chain config "${projectPath}" because the project is not trusted; using bundled config instead.`,
+			);
+			sourcePath = bundledPath;
+			source = "bundled";
 		} else {
-			sourcePath = join(bundledDir, "agent-chain.yaml");
+			sourcePath = bundledPath;
+			source = "bundled";
 		}
 	}
 
 	const raw = readChainConfigFile(sourcePath);
 	const parsed = parseChainYaml(raw, sourcePath, { bundledDir });
-	return { ...parsed, sourcePath, warnings: [...discoveryWarnings, ...parsed.warnings] };
+	return { ...parsed, sourcePath, source, warnings: [...discoveryWarnings, ...parsed.warnings] };
 }

@@ -5,7 +5,7 @@ Pi Agent Chain 2 — a stateless, single-chain, YAML-driven sequential pipeline 
 - Registers only the `run_chain` tool (no `/chain`, `/chain-list`, or `/chain-send` commands).
 - Each step spawns a fresh, stateless `pi` subagent session; previous step output feeds the next.
 - Optional per-step system-prompt handling: `append` (default) or `replace`.
-- Compact TUI widget and footer status: mounted/initialized on `session_start`, updated live during runs, and final state remains visible until `session_shutdown` (widget is TUI-only).
+- Two-line TUI widget (header + one horizontal step row) with a static source-aware footer status: mounted/initialized on `session_start`, updated live during runs by the widget alone, and final state remains visible until `session_shutdown` (widget is TUI-only).
 - Configuration warnings and errors are surfaced through Pi UI notifications when `ctx.hasUI` is true (TUI/RPC).
 
 ## Requirements
@@ -28,10 +28,17 @@ pi -e ./packages/pi-agent-chain-2
 ## Configuration discovery
 
 1. `--agent-chain <path>` flag (resolved against `cwd`). Always honored; a missing file or parse error fails.
-2. Trusted project config at `join(cwd, CONFIG_DIR_NAME, "agents", "agent-chain.yaml")` — normally `.pi/agents/agent-chain.yaml`. Honored only when `ctx.isProjectTrusted()` is true. An untrusted project config is ignored with a warning and the bundled config is used.
-3. Bundled `agents/agent-chain.yaml`.
+2. Trusted project config at `join(cwd, CONFIG_DIR_NAME, "agents", "agent-chain.yaml")` — normally `.pi/agents/agent-chain.yaml`. Honored only when `ctx.isProjectTrusted()` is true. An untrusted existing project config is ignored with a warning and falls through to the global config if present, else the bundled config (the warning states which fallback was used).
+3. Global user config at `join(getAgentDir(), "extensions", "agent-chain.yaml")` — normally `~/.pi/agent/extensions/agent-chain.yaml`. Honors `PI_CODING_AGENT_DIR` / `--agent-dir`; user-owned, so there is no trust gate.
+4. Bundled `agents/agent-chain.yaml`.
 
-A flag or project YAML fully replaces the bundled config (no merging). Load errors are stored, reported via `ctx.ui.notify(..., "error")` only when `ctx.hasUI` is true, and thrown by `run_chain`; in print/json modes there is no notification (load errors are still stored and thrown by `run_chain`). Config warnings (for example unsupported agent frontmatter keys) likewise route only to Pi UI notifications when `ctx.hasUI` is true (never `console.warn`). The untrusted-project warning occurs only when the project file exists and no flag overrides it.
+A flag, project, or global YAML fully replaces the bundled config (no merging). A missing global config falls through to the bundled config; an existing but malformed or unreadable selected config (flag, project, or global) fails like a parse error. Load errors are stored, reported via `ctx.ui.notify(..., "error")` only when `ctx.hasUI` is true, and thrown by `run_chain`; in print/json modes there is no notification (load errors are still stored and thrown by `run_chain`). Config warnings (for example unsupported agent frontmatter keys) likewise route only to Pi UI notifications when `ctx.hasUI` is true (never `console.warn`). The untrusted-project warning occurs only when the project file exists and no flag overrides it.
+
+Relative agent paths (`./agents/foo.md`, `./foo.md`), `extensions`, and `prompt-templates` resolve against the selected config file's directory, so a global config can reference a sibling or relative `extensions/agents/` folder; bare agent names still resolve to bundled agents.
+
+Each load exposes a typed source label identifying the selected file: `flag`, `project`, `global`, or `bundled`. An ignored untrusted project config never labels the load as `project`: the label reflects the file actually used (for example `global` or `bundled`).
+
+Footer status includes the source label but is static: `session_start` sets `Chain(<source>): <name> (<n>)` (for example `Chain(global): plan-build-review (3)`), and `session_shutdown` clears it. Runs do not change the footer; the TUI widget is the sole live progress surface. The widget header displays `<name> (<source>)` next to the total elapsed time.
 
 ## Bundled assets
 
@@ -41,6 +48,8 @@ A flag or project YAML fully replaces the bundled config (no merging). Load erro
 Note: child processes run with `--no-skills --no-extensions`, so ambient/installed skills are not auto-loaded into the child. The `bowser` body references the `/playwright-bowser` skill; users can pass an explicit `--skill <path>` via a step's `flags` if needed.
 
 ## YAML schema
+
+See [`example.agent-chain.yaml`](./example.agent-chain.yaml) for a commented example covering every supported root and per-step setting.
 
 One YAML file defines exactly one chain:
 
@@ -53,7 +62,7 @@ extensions:                      # optional; inherited by every step
   - npm:@langchain/langsmith-pi-extension
 
 steps:                           # required, non-empty
-  - agent: planner               # required; bare name = bundled agent, path = project .md
+  - agent: planner               # required; bare name = bundled agent, path = .md relative to config file
     prompt: "Plan the implementation for: $INPUT"   # required
     system-prompt: append        # optional: append (default) | replace
     model: anthropic/claude-opus-4-7  # optional; empty/*/* falls back to orchestrator model
@@ -102,7 +111,7 @@ Interpolation is single-pass, so substituted values are never re-expanded. Place
 ### Agent resolution and frontmatter
 
 - Bare name (no `/` or `\`, and not ending in `.md`) → bundled `agents/<name>.md`.
-- A path (relative to the YAML file's directory, or absolute) → project `.md` file.
+- A path (relative to the selected YAML file's directory, or absolute) → local `.md` file (project or global sibling agents).
 - Agent files use slim frontmatter with only:
   ```markdown
   ---
@@ -138,10 +147,11 @@ Each step spawns `pi` with:
 
 - The agent system prompt body is written to a per-spawn temp file with mode `0600` and removed in cleanup.
 - Spawn runs with `cwd: ctx.cwd`, `shell: false`, inherited environment, and captures JSONL stdout.
-- Child output/usage come from assistant `message_end` events; live progress comes from `message_update` and `tool_execution_start`.
+- Authoritative child output/usage and latest-message context come from assistant `message_end` events. Streamed `message_update` (`text_delta`/`text_end`) text is retained only as an output fallback when no authoritative assistant `message_end` text exists; it is not rendered as current-work widget content. `tool_execution_start` is ignored.
 - Model and reasoning fall back to the orchestrator context as described above.
-- After each step that reports assistant usage/provider/model, subagent usage is recorded via `pi.appendUsage({ kind: "subagent", ... })`.
-- The widget is mounted only in TUI (`ctx.mode === "tui"`). On `session_start` it shows the chain header/status before any run; during runs it updates live with step status, elapsed time, and current work. After completion it keeps the final step states and frozen total elapsed visible until `session_shutdown`. Footer status is set on `session_start`, updated live during the run and at completion, and cleared on `session_shutdown`.
+- After each step that reports assistant usage/provider/model, subagent usage is recorded via `pi.appendUsage({ kind: "subagent", ... })`. Aggregated usage sums every assistant message for cost/token accounting, while each step's `contextTokens` is overwritten on every assistant `message_end` with that latest message's `input + cacheRead + cacheWrite` (or `0` when it has no usable usage); `contextTokens` is included unconditionally in per-step details snapshots, including pending steps (`0`).
+- The widget is mounted only in TUI (`ctx.mode === "tui"`). It always renders two lines: a truncated header `<name> (<source>) <totalElapsed>` and exactly one horizontal steps row of cells in chain order joined with ` │ `. Each cell shows the status bullet and agent display name; active/finished/error steps add `formatTokenPair(contextTokens, parentContextWindow)` and elapsed time, while pending steps remain `◇ <name>`. The row is built as one string and truncated at the right edge to the terminal width (narrow widths never add step rows or exceed the width). `parentContextWindow` comes from `ctx.model.contextWindow` at run start (finite positive, else `0`, shown as `?`) and resets across session lifecycle cleanup. After completion the final cells and frozen total elapsed remain visible until `session_shutdown`. The render cache key includes chain name, source, total elapsed, window, and per-step status/identity/elapsed/context tokens; `invalidate()`, `dispose()`, 1 Hz elapsed ticks, repaint requests, and frozen final elapsed behavior are preserved. Footer status is set only on `session_start` and cleared on `session_shutdown`.
+- The `run_chain` chat row is prompt-only: collapsed shows `run_chain <chainName> — <60-char task preview>` plus a right-aligned `ctrl+o full prompt` hint; expanded shows the title, right-aligned `ctrl+o collapse`, `Task prompt:`, a blank line, and the full prompt. Successful/running/partial and non-error missing-details result bodies render no lines; output is rendered only on failure as a compact error header/message using `details.error`, with model result text as a safe fallback when details are absent or incomplete (never step lists, `fullOutput`, or response Markdown).
 - `before_agent_start` mutates `event.systemPromptOptions.sections["agent-chain"]` to include the chain name/description, flow, numbered step agent descriptions, and orchestrator body when configured. It does not replace the full system prompt.
 - Tool `promptGuidelines` prefer `run_chain` for file-changing work unless the user explicitly permits direct edits, and instruct the orchestrator to verify the chain's output and call `run_chain` again with corrective feedback until the desired outcome is achieved.
 - Step failures/aborts stop the chain. The failing step returns `isError: true` with its output and details preserved; there is no automatic retry inside the extension.
@@ -156,7 +166,7 @@ extensions:
 ```
 
 - Child processes inherit the environment, so variables such as `TRACE_TO_LANGSMITH` and `LANGSMITH_PI_API_KEY` flow through.
-- Parent `run_chain` tool `details` include a per-step breakdown (agent, model, status, elapsed, output, error, usage) even when child extensions are not loaded.
+- Parent `run_chain` tool `details` include a per-step breakdown (agent, model, status, elapsed, `contextTokens`, output, error, usage) even when child extensions are not loaded.
 - Child processes run as separate Pi processes and receive the parent session id via `--session-id`, keeping `thread_id` grouping consistent. The stock LangSmith extension creates a separate root trace per process, so child traces are not nested under the parent `run_chain` tool span by default.
 
 ## Limitations

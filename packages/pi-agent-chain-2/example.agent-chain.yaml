@@ -1,0 +1,47 @@
+# Example agent chain config for @dsshap/pi-agent-chain-2.
+# One YAML = one chain. Unknown root/step keys are load errors. See README for discovery order.
+# Relative agent/extension/prompt-template paths resolve against this YAML's directory.
+
+name: example-plan-build-review              # optional; defaults to YAML basename
+description: "Plan, implement, and review — example chain"  # optional; default ""
+orchestrator: planner                        # optional agent name or .md path; body added to system prompt
+extensions:                                  # optional; inherited by every step (npm:/git:/builtin:/abs pass through)
+  - npm:@langchain/langsmith-pi-extension
+
+steps:                                       # required; non-empty list, run sequentially
+  - agent: planner                           # required; bare name = bundled agent, path = .md relative to this YAML (or abs)
+    prompt: "Plan the implementation for: $INPUT\n\nOriginal task: $ORIGINAL"  # required; $INPUT = prev output/original task, $ORIGINAL = original task
+    system-prompt: append                    # optional; append (default) | replace
+    model: "anthropic/claude-opus-4-7"       # optional; provider/model; "" or "*/*" inherits orchestrator model
+    reasoning: high                          # optional; off|minimal|low|medium|high|xhigh|max (unset inherits orchestrator)
+    tools: read,grep,find,ls                 # optional allowlist; comma string or YAML list
+    exclude-tools: bash,write                # optional denylist; comma string or YAML list
+    no-builtin-tools: false                  # optional boolean
+    extensions: npm:@example/step-extension  # optional; merged after chain extensions, deduped
+    prompt-templates: npm:@example/pi-prompts # optional; npm:/git:/abs pass through; relative paths must exist (builtin: not special)
+    flags: '--tag example --note "quoted value"'  # optional; shell-like string or YAML list, passed verbatim
+
+  - agent: builder
+    prompt: "Implement the following plan:\n\n$INPUT"
+    system-prompt: replace
+    model: "*/*"                             # quoted wildcard: inherit orchestrator model
+    reasoning: max
+    tools: [read, write, edit, bash, grep, find, ls]  # YAML list form
+    exclude-tools: []                        # empty list = no denylist
+    no-builtin-tools: true
+    extensions: npm:@example/step-extension
+    prompt-templates: npm:@example/pi-prompts
+    flags: ["--tag", "example", "--note", "quoted value"]  # YAML list form
+
+  - agent: code-reviewer
+    prompt: "Review this implementation for bugs, style, and correctness:\n\n$INPUT"
+    # system-prompt: append                   # default
+    # model: ""                              # default: inherit orchestrator model
+    reasoning: max
+    tools: read,bash,grep,find,ls
+    # exclude-tools: write,edit
+    # no-builtin-tools: false
+    # extensions: npm:@example/step-extension
+    # prompt-templates: npm:@example/pi-prompts
+    # flags: "--verbose"
+    # Local agent example: agent: ./agents/reviewer.md

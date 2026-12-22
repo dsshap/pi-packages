@@ -27,7 +27,7 @@
   - Parse agent `.md`: slim frontmatter `name` + `description` (warn-and-ignore all other keys), body = system prompt; missing name/body or unreadable file → hard error. Validate every referenced step agent + `orchestrator` at load.
   - `extensions`/`prompt-templates`: `npm:`/`git:`/`builtin:` (extensions only)/absolute pass through; else resolve relative to YAML dir and require existence.
   - Merge chain-level `extensions` before step extensions, dedupe preserving order.
-- `loadChainConfig({ cwd, flagValue, bundledDir, isProjectTrusted })`: flag path → project `join(cwd, CONFIG_DIR_NAME, "agents", "agent-chain.yaml")` (import `CONFIG_DIR_NAME` from `@earendil-works/pi-coding-agent`, never hardcode `.pi`) → bundled `agents/agent-chain.yaml`; whole file replaces bundled; missing/parse failures throw. Honor the project-local YAML only when `isProjectTrusted` is true; otherwise warn and skip it (flag is user-supplied and always honored).
+- `loadChainConfig({ cwd, flagValue, bundledDir, configDirName, agentDir, isProjectTrusted })`: flag path → trusted project `join(cwd, CONFIG_DIR_NAME, "agents", "agent-chain.yaml")` (import `CONFIG_DIR_NAME` from `@earendil-works/pi-coding-agent`, never hardcode `.pi`) → global `join(agentDir, "extensions", "agent-chain.yaml")` → bundled `agents/agent-chain.yaml`; whole file replaces bundled (no merging). Missing global falls through to bundled; missing selected file or parse failures throw. Honor the project-local YAML only when `isProjectTrusted` is true; otherwise warn and fall through to global if present, else bundled (flag is user-supplied and always honored).
 
 ## 3. `src/spawn-args.ts` — pure spawn/argv layer
 
@@ -45,7 +45,7 @@
 ## 4. `extensions/index.ts` — extension entry
 
 - Register `--agent-chain` string flag. Do not read `pi.getFlag()` in the factory (it returns only the default there); read it in `session_start` and lazily in `run_chain`.
-- No factory-time background resources; register tool/events synchronously. Load config in `session_start` and lazily before `run_chain`; pass `ctx.isProjectTrusted()` into the loader. Store load error.
+- No factory-time background resources; register tool/events synchronously. Load config in `session_start` and lazily before `run_chain`; pass `ctx.isProjectTrusted()` and `agentDir: getAgentDir()` (evaluated at config-load time, not module load) into the loader. Store load error.
 - Register single `run_chain` tool:
   - `task: string` TypeBox schema, `promptSnippet` + `promptGuidelines` (each bullet names `run_chain`; include prefer-chain-unless-user-permits-direct-work and verify-output/retry-with-feedback guidance), `executionMode: "sequential"`, `renderCall`/`renderResult`.
   - Execute steps sequentially, spawning via `resolvePiInvocation(...)` with `{ cwd: ctx.cwd, shell: false, stdio: ["ignore", "pipe", "pipe"] }` and inherited env.
@@ -68,7 +68,7 @@
 
 ## 6. Unit tests (`packages/pi-agent-chain-2/__tests__/`)
 
-- `chain-config.test.ts`: valid full parse, defaults, strict validation errors (unknown keys/enums/missing fields/malformed YAML), chain+step extension merge/dedupe, agent resolution (bundled/path/missing, slim frontmatter warn-ignore), extension/prompt-template path rules, flags splitting, discovery precedence (temp dirs) and `isProjectTrusted` gating (untrusted project YAML ignored, flag/bundled used).
+- `chain-config.test.ts`: valid full parse, defaults, strict validation errors (unknown keys/enums/missing fields/malformed YAML), chain+step extension merge/dedupe, agent resolution (bundled/path/missing, slim frontmatter warn-ignore), extension/prompt-template path rules, flags splitting, discovery precedence (temp dirs: flag → trusted project → global → bundled), untrusted project fallback to global with warning / to bundled when no global, global parse error, global-relative agent/extension/prompt-template resolution, and `isProjectTrusted` gating. Index tests isolate `PI_CODING_AGENT_DIR` and cover global discovery end-to-end.
 - `spawn-args.test.ts`: argv for minimal + all options (`--no-mcp`, `--`, `--session-id`), append vs replace, model/reasoning fallbacks, chain extensions before step, flags verbatim, `$INPUT`/`$ORIGINAL` single-pass interpolation, `resolvePiInvocation` branches.
 - `child-supervisor.test.ts`: port existing supervisor tests (natural exit, abort, shutdown, SIGTERM→SIGKILL, idempotency, listener cleanup).
 - Optional `index.test.ts`: package layout/package.json assertions + fake-API registration check (flag, tool fields, before_agent_start mutates `systemPromptOptions.sections` and does not return `systemPrompt`).
